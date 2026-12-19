@@ -68,11 +68,21 @@ impl Log {
     }
 
     pub fn pane<S: 'static>(self: &Rc<Self>, key: &str, style: TextStyle, ink: Color) -> El {
+        self.pane_capped::<S>(key, style, ink, 306.0)
+    }
+
+    pub fn pane_capped<S: 'static>(
+        self: &Rc<Self>,
+        key: &str,
+        style: TextStyle,
+        ink: Color,
+        max_height: f32,
+    ) -> El {
         let lines = self.clone();
         let source = self.clone();
         let line_height = (style.size * 1.35).ceil();
         let height =
-            (self.rows.len() as f32 * line_height).clamp(line_height, 306.0_f32.max(line_height));
+            (self.rows.len() as f32 * line_height).clamp(line_height, max_height.max(line_height));
 
         col()
             .key(key)
