@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    ".",
+    "themes/rune-adwaita",
+]
+resolver = "3"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc", default-features = false }
+runestone = { path = "." }
+
+[package]
+name = "runestone"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Layered desktop UI framework, theme contract, shell, and reusable views for Rune applications."
+
+[dependencies]
+rune.workspace = true
+rune-kit-core.workspace = true
+

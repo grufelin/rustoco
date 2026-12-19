@@ -1,0 +1,13 @@
+[package]
+name = "rune-adwaita"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Adwaita theme and widgets implemented in Rune."
+
+[dependencies]
+rune.workspace = true
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc", default-features = false }
+runestone.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

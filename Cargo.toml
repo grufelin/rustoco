@@ -1,0 +1,38 @@
+[package]
+name = "rustoco"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "rustoco"
+
+[features]
+simulation = ["dep:rusqlite"]
+
+[[bin]]
+name = "rustoco-simulator"
+path = "src/bin/rustoco-simulator.rs"
+required-features = ["simulation"]
+
+[dependencies]
+rusqlite = { version = "0.41.1", optional = true, features = ["bundled"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc", default-features = false, features = ["markdown"] }
+runestone = { path = "vendor/runestone" }
+rune-adwaita = { path = "vendor/runestone/themes/rune-adwaita" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[patch.crates-io]
+# Cargo applies patches from the root manifest. Match Rune's pinned revision.
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
