@@ -1,9 +1,10 @@
 use super::{
-    Action, App, MenuTarget, Page, Phase, ProjectAttention, Shell, Tx, icons,
+    Action, App, MenuTarget, Page, Phase, ProjectAttention, Shell, SuggestList, Tx, icons,
     transcript::{Conversation, SessionStatus, permission_kind_label},
 };
 use crate::{
     acp::ConfigOption,
+    composer_suggest::TriggerKind,
     session::PermissionOptionKind,
     storage::{SavedConfig, normalize_path},
 };
@@ -58,6 +59,8 @@ impl Desktop for App {
             "session-menu" => self.session_menu_popover(&k),
             "composer-agent-menu" => self.composer_agent_popover(&k),
             "composer-config-menu" => self.composer_config_popover(&k),
+            "composer-attach-menu" => self.composer_attach_popover(&k),
+            "composer-suggest" => self.composer_suggest_popover(&k),
             _ => el().into(),
         }
     }
@@ -723,20 +726,26 @@ impl App {
                 .on_press(Self::submit),
         };
         let footer = self.composer_footer(conv_id, c, action, k);
+        let attachments_bar = self.composer_attachments_bar(conv_id, c, k);
         let composer = Composer {
             key: "draft",
             placeholder: if session.phase == Phase::Draft {
-                "Ask the agent to work on this project…"
+                "Ask the agent to work on this project… (@ files, / commands)"
             } else {
-                "Message the agent…"
+                "Message the agent… (@ files, / commands)"
             },
             draft: |s: &mut Self| &mut s.current_mut().expect("active conversation").draft,
             submit: Self::submit,
-            top: None,
+            top: attachments_bar,
             actions: Some(footer),
             suggest: None,
         }
-        .build(&c.draft, k);
+        .build_with(&c.draft, k, |area| {
+            area.on_change(|s: &mut Self, tx: &mut Tx| s.sync_composer_suggest(tx))
+                .on_input_selection(|s: &mut Self, tx: &mut Tx| s.sync_composer_suggest(tx))
+                .on_key_preview(|s: &mut Self, ev, tx| s.handle_composer_key_preview(ev, tx))
+                .on_input_paste(|s: &mut Self, content, tx| s.handle_composer_paste(content, tx))
+        });
         body.child(
             col()
                 .key("composer")
@@ -744,6 +753,86 @@ impl App {
                 .shrink_by(0.)
                 .child(composer.w_full().max_w(838.).padding(14.)),
         )
+    }
+
+    fn composer_attachments_bar(&self, conv_id: usize, c: &Conversation, k: &Kit) -> Option<El> {
+        if c.attachments.is_empty() {
+            return None;
+        }
+        let image_unsupported = c.session.is_live() && !c.session.prompt_capabilities().image;
+        let mut bar = row().key("composer-attachments").gap(6.).flex_wrap();
+        for (idx, att) in c.attachments.iter().enumerate() {
+            let warn = att.is_image() && image_unsupported;
+            let kind_icon = if att.is_image() {
+                &icons::IMAGE
+            } else {
+                &icons::FILE
+            };
+            let help = if warn {
+                format!(
+                    "{} — current agent does not advertise image prompt support",
+                    att.help_text()
+                )
+            } else {
+                att.help_text()
+            };
+            let remove_label = format!("Remove {}", att.display_name());
+            let mut chip = row()
+                .key(format!("attachment-chip-{idx}"))
+                .center_y()
+                .gap(6.)
+                .pl(8.)
+                .pr(4.)
+                .py(3.)
+                .fill(if warn { k.c.warning.bg } else { k.c.bg_base })
+                .border(
+                    1.,
+                    if warn {
+                        k.c.warning.border
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .radius(8.)
+                .help(&help)
+                .child(
+                    icon(kind_icon, 13.)
+                        .color(if warn { k.c.warning.fg } else { k.c.icon_muted })
+                        .shrink_by(0.)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(att.display_name())
+                        .font(k.ty.small_medium)
+                        .color(if warn {
+                            k.c.warning.fg
+                        } else {
+                            k.c.text_strong
+                        })
+                        .max_w(180.)
+                        .truncate(),
+                );
+            if let Some(detail) = att.detail_label() {
+                chip = chip.child(
+                    text(detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .shrink_by(0.),
+                );
+            }
+            chip = chip.child(
+                IconButton::new(&adw_icons::CLOSE)
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::Ghost)
+                    .label(remove_label)
+                    .build(k)
+                    .key(format!("attachment-remove-{idx}"))
+                    .help("Remove attachment")
+                    .on_press(move |s: &mut App, _: &mut Tx| s.remove_attachment(conv_id, idx)),
+            );
+            bar = bar.child(chip);
+        }
+        Some(bar)
     }
 
     fn composer_footer(&self, conv_id: usize, c: &Conversation, action: El, k: &Kit) -> El {
@@ -756,6 +845,21 @@ impl App {
         };
 
         let mut controls = row().center_y().gap(6.).flex_wrap();
+        let attach_disabled = matches!(session.phase, Phase::Running | Phase::Stopping);
+        let mut attach_btn = IconButton::new(&icons::PAPERCLIP)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::Ghost)
+            .disabled(attach_disabled)
+            .label("Attach files")
+            .build(k)
+            .key("composer-attach")
+            .help("Attach files or images");
+        if !attach_disabled {
+            attach_btn = attach_btn.on_press(move |s: &mut App, tx: &mut Tx| {
+                s.open_attach_menu(conv_id, tx);
+            });
+        }
+        controls = controls.child(attach_btn);
         if session.phase == Phase::Draft {
             let label = agent_label.to_owned();
             let font = k.ty.small_medium;
@@ -1532,6 +1636,295 @@ impl App {
             placement: Placement::TopStart,
             width: 280.,
             max_height: 320.,
+            menus: vec![],
+        }
+    }
+
+    fn composer_attach_popover(&self, k: &Kit) -> Popup {
+        let Some(MenuTarget::ComposerAttach(conv_id)) = self.menu_target else {
+            return el().into();
+        };
+        let picking = self.file_picker.is_some();
+        let mut body = col()
+            .gap(8.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(
+                        text("Attach file")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_strong)
+                            .grow(1.)
+                            .min_w(0.),
+                    )
+                    .child(
+                        Button::new(if picking {
+                            "Opening…"
+                        } else {
+                            "Browse files…"
+                        })
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(picking)
+                        .build(k)
+                        .key("attach-browse")
+                        .on_press(move |s: &mut App, _: &mut Tx| s.browse_attach_files(conv_id)),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(
+                        TextInput::new(&self.attach_path_input)
+                            .label("File path")
+                            .placeholder("Relative or absolute path…")
+                            .width(None)
+                            .on_edit(|s: &mut App| &mut s.attach_path_input)
+                            .on_submit(move |s: &mut App, tx: &mut Tx| {
+                                s.confirm_attach_path(conv_id, tx);
+                            })
+                            .build(k)
+                            .key("attach-path-input")
+                            .grow(1.)
+                            .min_w(0.),
+                    )
+                    .child(
+                        Button::new("Add")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Submit)
+                            .build(k)
+                            .key("attach-path-confirm")
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.confirm_attach_path(conv_id, tx);
+                            }),
+                    ),
+            );
+        if let Some(err) = &self.attach_error {
+            body = body.child(
+                text(err)
+                    .key("attach-error")
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
+        body = body.child(
+            text("Paste images or files directly into the composer, or type @ to mention project files.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+        Popup {
+            body,
+            placement: Placement::TopStart,
+            width: 340.,
+            max_height: 220.,
+            menus: vec![],
+        }
+    }
+
+    fn composer_suggest_popover(&self, k: &Kit) -> Popup {
+        let Some(state) = &self.suggest else {
+            return el().into();
+        };
+        let list = self.suggest_items(state);
+        let mut body = col().key("composer-suggest-list").gap(2.);
+
+        match (state.trigger.kind, list) {
+            (TriggerKind::Mention, SuggestList::Mentions { items, loading }) => {
+                body = body.child(
+                    text(if loading && items.is_empty() {
+                        "Indexing project files…"
+                    } else {
+                        "Project files"
+                    })
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .px(8.)
+                    .py(4.),
+                );
+                if items.is_empty() {
+                    if !loading {
+                        body = body.child(
+                            text("No matching files")
+                                .key("suggest-empty")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .px(8.)
+                                .py(6.),
+                        );
+                    }
+                } else {
+                    let selected_idx = state.selected.min(items.len() - 1);
+                    for (idx, entry) in items.into_iter().enumerate() {
+                        let selected = idx == selected_idx;
+                        let item_icon = if entry.is_dir {
+                            &adw_icons::FOLDER
+                        } else {
+                            &icons::FILE
+                        };
+                        let label_path = entry.path.clone();
+                        let display_path = entry.path.clone();
+                        let font = if selected { k.ty.ui_medium } else { k.ty.ui };
+                        let strong = k.c.text_strong;
+                        let icon_color = k.c.icon_muted;
+                        let mut btn = Button::new(&label_path)
+                            .variant(if selected {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .label_with(move |_, ink| {
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .gap(8.)
+                                    .child(
+                                        icon(item_icon, 14.)
+                                            .color(icon_color)
+                                            .shrink_by(0.)
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text(display_path)
+                                            .font(font)
+                                            .color(if selected { strong } else { ink })
+                                            .grow(1.)
+                                            .min_w(0.)
+                                            .truncate(),
+                                    )
+                            })
+                            .build(k)
+                            .w_full()
+                            .key(format!("suggest-item-{idx}"))
+                            .preserve_focus_on_press(true)
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.accept_composer_suggestion(idx, tx);
+                            });
+                        if selected {
+                            btn = btn.a11y_selected(true);
+                        }
+                        body = body.child(btn);
+                    }
+                }
+            }
+            (TriggerKind::Command, SuggestList::Commands(items)) => {
+                body = body.child(
+                    text("Commands & skills")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .px(8.)
+                        .py(4.),
+                );
+                if items.is_empty() {
+                    body = body.child(
+                        text(if state.trigger.query.is_empty() {
+                            "No commands advertised by this agent"
+                        } else {
+                            "No matching commands"
+                        })
+                        .key("suggest-empty")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .px(8.)
+                        .py(6.),
+                    );
+                } else {
+                    let selected_idx = state.selected.min(items.len() - 1);
+                    for (idx, cmd) in items.into_iter().enumerate() {
+                        let selected = idx == selected_idx;
+                        let cmd_title = format!("/{}", cmd.name);
+                        let hint = cmd.input_hint.clone();
+                        let badge = cmd.source.badge();
+                        let desc = (!cmd.description.is_empty()).then_some(cmd.description.clone());
+                        let has_desc = desc.is_some();
+                        let title_font = if selected { k.ty.ui_medium } else { k.ty.ui };
+                        let small_font = k.ty.small;
+                        let mono_font = k.ty.small.mono();
+                        let strong = k.c.text_strong;
+                        let muted = k.c.text_muted;
+                        let faint = k.c.text_faint;
+                        let badge_bg = k.c.bg_base;
+                        let badge_border = k.c.border_muted;
+                        let a11y = cmd_title.clone();
+
+                        let mut btn = Button::new(&a11y)
+                            .variant(if selected {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .label_with(move |_, ink| {
+                                let mut top_row = row().w_full().center_y().gap(6.).child(
+                                    text(cmd_title)
+                                        .font(title_font)
+                                        .color(if selected { strong } else { ink })
+                                        .shrink_by(0.),
+                                );
+                                if let Some(hint_text) = hint {
+                                    top_row = top_row.child(
+                                        text(hint_text)
+                                            .font(mono_font)
+                                            .color(faint)
+                                            .grow(1.)
+                                            .min_w(0.)
+                                            .truncate(),
+                                    );
+                                }
+                                if let Some(badge_label) = badge {
+                                    top_row = top_row.child(
+                                        text(badge_label)
+                                            .font(small_font)
+                                            .color(muted)
+                                            .px(6.)
+                                            .py(1.)
+                                            .fill(badge_bg)
+                                            .border(1., badge_border)
+                                            .radius(5.)
+                                            .shrink_by(0.),
+                                    );
+                                }
+                                let mut inner = col().w_full().gap(1.).child(top_row);
+                                if let Some(desc_text) = desc {
+                                    inner = inner.child(
+                                        text(desc_text)
+                                            .font(small_font)
+                                            .color(muted)
+                                            .w_full()
+                                            .truncate(),
+                                    );
+                                }
+                                inner
+                            })
+                            .build(k)
+                            .w_full()
+                            .key(format!("suggest-item-{idx}"))
+                            .preserve_focus_on_press(true)
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.accept_composer_suggestion(idx, tx);
+                            });
+                        if has_desc {
+                            btn = btn.h(46.);
+                        }
+                        if selected {
+                            btn = btn.a11y_selected(true);
+                        }
+                        body = body.child(btn);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Popup {
+            body,
+            placement: Placement::TopStart,
+            width: 420.,
+            max_height: 260.,
             menus: vec![],
         }
     }

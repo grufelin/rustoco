@@ -4,13 +4,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ConfigChoice, ConfigOption, ConfigOptionSource, Event, PermissionOption, PermissionOptionKind,
-    PermissionRequest, PlanEntry, ToolContent, ToolLocation, ToolUpdate,
+    AvailableCommand, ConfigChoice, ConfigOption, ConfigOptionSource, Event, PermissionOption,
+    PermissionOptionKind, PermissionRequest, PlanEntry, PromptCapabilities, PromptPart,
+    ToolContent, ToolLocation, ToolUpdate, encode_prompt_blocks,
 };
 
 pub(super) struct Session {
     rpc: Rpc,
     phase: Phase,
+    prompt_capabilities: PromptCapabilities,
 }
 
 enum Phase {
@@ -89,10 +91,16 @@ impl Session {
                 cwd: cwd.to_owned(),
                 resume: resume.map(str::to_owned),
             },
+            prompt_capabilities: PromptCapabilities::default(),
         })
     }
 
-    pub(super) fn prompt(&mut self, text: &str) -> Result<(), String> {
+    #[cfg(test)]
+    pub(super) fn prompt_capabilities(&self) -> PromptCapabilities {
+        self.prompt_capabilities
+    }
+
+    pub(super) fn prompt_parts(&mut self, parts: &[PromptPart]) -> Result<(), String> {
         let Phase::Ready {
             session_id, turn, ..
         } = &mut self.phase
@@ -102,11 +110,12 @@ impl Session {
         if turn.is_some() {
             return Err("ACP session already has an active prompt".into());
         }
+        let blocks = encode_prompt_blocks(parts, self.prompt_capabilities)?;
         let request_id = self.rpc.request(
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }],
+                "prompt": blocks,
             }),
         )?;
         *turn = Some(Turn {
@@ -300,6 +309,10 @@ impl Session {
                         "unsupported ACP protocol version {}",
                         result["protocolVersion"]
                     ));
+                }
+                if let Some(caps) = parse_prompt_capabilities(result) {
+                    self.prompt_capabilities = caps;
+                    events.push(Event::PromptCapabilities(caps));
                 }
                 let mut params = json!({ "cwd": cwd, "mcpServers": [] });
                 let method = if let Some(existing) = resume.as_ref() {
@@ -891,6 +904,10 @@ pub(super) fn update_event(update: &Value) -> Option<Event> {
             .get("configOptions")
             .and_then(parse_config_options_array)
             .map(Event::ConfigOptions),
+        "available_commands_update" => update
+            .get("availableCommands")
+            .and_then(parse_available_commands)
+            .map(Event::AvailableCommands),
         "current_mode_update" => update
             .get("currentModeId")
             .or_else(|| update.get("modeId"))
@@ -1020,4 +1037,52 @@ fn tool_exit_code(update: &Value) -> Option<i64> {
         .and_then(|raw| raw.get("exitCode").or_else(|| raw.get("exit_code")))
         .or_else(|| update.get("exitCode").or_else(|| update.get("exit_code")))
         .and_then(Value::as_i64)
+}
+
+pub(super) fn parse_prompt_capabilities(result: &Value) -> Option<PromptCapabilities> {
+    let caps = result
+        .get("agentCapabilities")?
+        .get("promptCapabilities")?
+        .as_object()?;
+    Some(PromptCapabilities {
+        image: caps.get("image").and_then(Value::as_bool).unwrap_or(false),
+        audio: caps.get("audio").and_then(Value::as_bool).unwrap_or(false),
+        embedded_context: caps
+            .get("embeddedContext")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+pub(super) fn parse_available_commands(value: &Value) -> Option<Vec<AvailableCommand>> {
+    let items = value.as_array()?;
+    let mut commands = Vec::new();
+    for entry in items {
+        let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let input_hint = entry
+            .get("input")
+            .and_then(|input| input.get("hint"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_owned);
+        commands.push(AvailableCommand {
+            name: name.to_owned(),
+            description,
+            input_hint,
+        });
+    }
+    Some(commands)
 }

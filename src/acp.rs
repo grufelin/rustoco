@@ -7,20 +7,55 @@ mod tests;
 use std::{
     borrow::Cow,
     collections::VecDeque,
+    fs,
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Condvar, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use session::Session;
 
 const DEFAULT_STDERR_MAX_LINES: usize = 500;
 const DEFAULT_STDERR_MAX_BYTES: usize = 64 * 1024;
 const STDERR_TRUNCATED_BANNER: &str = "[earlier stderr output truncated]\n";
+
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_EMBEDDED_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_TOTAL_EMBEDDED_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptCapabilities {
+    pub image: bool,
+    pub audio: bool,
+    pub embedded_context: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableCommand {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPart {
+    Text(String),
+    Image {
+        name: String,
+        mime_type: String,
+        data: Vec<u8>,
+        uri: Option<String>,
+    },
+    File {
+        path: PathBuf,
+        name: String,
+        mime_type: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanEntry {
@@ -163,7 +198,9 @@ impl ConfigOption {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    PromptCapabilities(PromptCapabilities),
     Ready(String),
+    AvailableCommands(Vec<AvailableCommand>),
     ConfigOptions(Vec<ConfigOption>),
     ConfigChanged {
         config_id: String,
@@ -410,8 +447,24 @@ impl Client {
         self.connection.stderr.lock().unwrap().buffer.snapshot()
     }
 
+    #[cfg(test)]
+    pub fn prompt_capabilities(&self) -> PromptCapabilities {
+        self.connection
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(PromptCapabilities::default, Session::prompt_capabilities)
+    }
+
+    #[cfg(test)]
     pub fn prompt(&mut self, text: &str) -> Result<(), String> {
-        self.connection.command(|session| session.prompt(text))
+        self.prompt_parts(&[PromptPart::Text(text.to_owned())])
+    }
+
+    pub fn prompt_parts(&mut self, parts: &[PromptPart]) -> Result<(), String> {
+        self.connection
+            .command(|session| session.prompt_parts(parts))
     }
 
     pub fn cancel(&mut self) -> Result<(), String> {
@@ -641,4 +694,252 @@ impl Connection {
             let _ = child.wait();
         }
     }
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let mut uri = String::with_capacity(raw.len() + 16);
+    uri.push_str("file://");
+    if !raw.starts_with('/') {
+        uri.push('/');
+    }
+    for byte in raw.as_bytes() {
+        let keep = matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/'
+        );
+        if keep {
+            uri.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+pub fn infer_mime_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        "rs" => Some("text/x-rust"),
+        "py" => Some("text/x-python"),
+        "js" | "mjs" | "cjs" => Some("text/javascript"),
+        "ts" | "tsx" => Some("text/typescript"),
+        "jsx" => Some("text/jsx"),
+        "json" => Some("application/json"),
+        "toml" => Some("application/toml"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "md" | "markdown" => Some("text/markdown"),
+        "html" | "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "xml" => Some("application/xml"),
+        "sh" | "bash" | "zsh" => Some("text/x-shellscript"),
+        "c" | "h" => Some("text/x-c"),
+        "cc" | "cpp" | "cxx" | "hpp" => Some("text/x-c++"),
+        "go" => Some("text/x-go"),
+        "java" => Some("text/x-java"),
+        "sql" => Some("application/sql"),
+        "txt" | "log" | "csv" | "ini" | "cfg" | "conf" | "env" => Some("text/plain"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+pub fn is_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+    )
+}
+
+pub fn is_image_path(path: &Path) -> bool {
+    infer_mime_type(path).is_some_and(is_image_mime)
+}
+
+pub fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB")
+    }
+}
+
+fn read_bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    Ok(buf)
+}
+
+fn resource_link_block(
+    uri: String,
+    name: &str,
+    mime_type: Option<&str>,
+    description: Option<String>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!("resource_link"));
+    obj.insert("uri".into(), json!(uri));
+    obj.insert("name".into(), json!(name));
+    if let Some(mime) = mime_type {
+        obj.insert("mimeType".into(), json!(mime));
+    }
+    if let Some(desc) = description {
+        obj.insert("description".into(), json!(desc));
+    }
+    Value::Object(obj)
+}
+
+pub fn encode_prompt_blocks(
+    parts: &[PromptPart],
+    capabilities: PromptCapabilities,
+) -> Result<Vec<Value>, String> {
+    let mut blocks = Vec::new();
+    let mut total_embedded = 0usize;
+
+    for part in parts {
+        match part {
+            PromptPart::Text(text) => {
+                if !text.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+            }
+            PromptPart::Image {
+                name,
+                mime_type,
+                data,
+                uri,
+            } => {
+                if !capabilities.image {
+                    return Err(format!(
+                        "This agent does not advertise image prompt support ({name}). Remove the image to send."
+                    ));
+                }
+                if data.is_empty() {
+                    return Err(format!("Image attachment {name} is empty."));
+                }
+                if data.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                    return Err(format!(
+                        "Image attachment {name} ({}) exceeds the {} limit.",
+                        format_byte_size(data.len() as u64),
+                        format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64),
+                    ));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), json!("image"));
+                obj.insert("data".into(), json!(encode_base64(data)));
+                obj.insert("mimeType".into(), json!(mime_type));
+                if let Some(uri) = uri {
+                    obj.insert("uri".into(), json!(uri));
+                }
+                blocks.push(Value::Object(obj));
+            }
+            PromptPart::File {
+                path,
+                name,
+                mime_type,
+            } => {
+                let meta = fs::metadata(path)
+                    .map_err(|e| format!("Cannot read attached file {name}: {e}"))?;
+                let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let uri = path_to_file_uri(&abs);
+                let mime = mime_type.as_deref().or_else(|| infer_mime_type(&abs));
+
+                if meta.is_dir() {
+                    blocks.push(resource_link_block(
+                        uri,
+                        name,
+                        None,
+                        Some("Directory".into()),
+                    ));
+                    continue;
+                }
+
+                let size = meta.len();
+                if capabilities.embedded_context {
+                    let remaining = MAX_TOTAL_EMBEDDED_BYTES.saturating_sub(total_embedded);
+                    let file_cap = MAX_EMBEDDED_TEXT_BYTES.min(remaining);
+                    if size <= file_cap as u64 {
+                        let bytes = read_bounded_bytes(&abs, file_cap)?;
+                        if bytes.len() <= file_cap && !bytes.contains(&0) {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                total_embedded += text.len();
+                                blocks.push(json!({
+                                    "type": "resource",
+                                    "resource": {
+                                        "uri": uri,
+                                        "mimeType": mime.unwrap_or("text/plain"),
+                                        "text": text,
+                                    }
+                                }));
+                                continue;
+                            }
+                        }
+                        let desc = if size > file_cap as u64 {
+                            format!(
+                                "Exceeds inline limit ({}); referenced by path",
+                                format_byte_size(size)
+                            )
+                        } else {
+                            format!(
+                                "Binary file ({}); referenced by path",
+                                format_byte_size(size)
+                            )
+                        };
+                        blocks.push(resource_link_block(uri, name, mime, Some(desc)));
+                    } else {
+                        let desc = format!(
+                            "Exceeds inline limit ({}); referenced by path",
+                            format_byte_size(size)
+                        );
+                        blocks.push(resource_link_block(uri, name, mime, Some(desc)));
+                    }
+                } else {
+                    blocks.push(resource_link_block(uri, name, mime, None));
+                }
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        return Err("Enter a prompt or attach a file".into());
+    }
+    Ok(blocks)
 }

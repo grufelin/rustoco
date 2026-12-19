@@ -1,9 +1,12 @@
 //! Live state is scoped to one agent process. Restoring a file never starts it.
-use crate::acp::{self, Client, ConfigOption, ConfigOptionSource, Event};
+use crate::acp::{
+    self, AvailableCommand, Client, ConfigOption, ConfigOptionSource, Event, PromptCapabilities,
+    PromptPart,
+};
 pub use crate::acp::{PermissionOptionKind, PermissionRequest as Permission};
 use crate::storage::{
-    Agent, History, Message, PlanEntry, SavedConfig, Store, ToolContent, ToolLocation,
-    derive_title, now_millis, write_json,
+    Agent, History, Message, PlanEntry, SavedAttachment, SavedConfig, Store, ToolContent,
+    ToolLocation, UserMessage, derive_title, now_millis, write_json,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -30,6 +33,48 @@ impl Phase {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSubmission {
+    pub text: String,
+    pub parts: Vec<PromptPart>,
+    pub saved_attachments: Vec<SavedAttachment>,
+}
+
+impl PromptSubmission {
+    #[cfg(test)]
+    pub fn text_only(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let parts = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![PromptPart::Text(text.clone())]
+        };
+        Self {
+            text,
+            parts,
+            saved_attachments: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.saved_attachments.is_empty() && self.parts.is_empty()
+    }
+
+    pub fn title_source(&self) -> String {
+        if !self.text.trim().is_empty() {
+            self.text.clone()
+        } else if let Some(first) = self.saved_attachments.first() {
+            if self.saved_attachments.len() == 1 {
+                format!("Attached {}", first.name)
+            } else {
+                format!("Attached {} files", self.saved_attachments.len())
+            }
+        } else {
+            String::new()
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct PollOutcome {
     pub changed: bool,
@@ -37,6 +82,7 @@ pub struct PollOutcome {
     pub failed: bool,
     pub permission_requested: bool,
     pub config_error: Option<String>,
+    pub prompt_error: Option<String>,
     pub confirmed_user_configs: Vec<(String, String)>,
 }
 
@@ -50,14 +96,16 @@ pub struct Session {
     pub phase: Phase,
     pub requests: VecDeque<Permission>,
     pub save_error: Option<String>,
+    prompt_capabilities: PromptCapabilities,
+    available_commands: Vec<AvailableCommand>,
     config_options: Vec<ConfigOption>,
     in_flight_config: Option<InFlightConfig>,
     desired_defaults: BTreeMap<String, String>,
     startup_config_queue: VecDeque<(String, String)>,
     path: Option<PathBuf>,
     client: Option<Client>,
-    pending_prompt: Option<String>,
-    failed_prompt: Option<String>,
+    pending_prompt: Option<PromptSubmission>,
+    failed_prompt: Option<PromptSubmission>,
     turn_started: Option<Instant>,
     dirty: bool,
     event_seq: u64,
@@ -89,6 +137,8 @@ impl Session {
             path: None,
             phase: Phase::Draft,
             requests: VecDeque::new(),
+            prompt_capabilities: PromptCapabilities::default(),
+            available_commands: Vec::new(),
             config_options: Vec::new(),
             in_flight_config: None,
             desired_defaults,
@@ -110,6 +160,8 @@ impl Session {
             path: Some(path),
             phase: Phase::Saved,
             requests: VecDeque::new(),
+            prompt_capabilities: PromptCapabilities::default(),
+            available_commands: Vec::new(),
             config_options: Vec::new(),
             in_flight_config: None,
             desired_defaults: BTreeMap::new(),
@@ -152,6 +204,14 @@ impl Session {
             .create(&history)
             .map_err(|e| format!("Create session: {e}"))?;
         Ok(Self::restore(path, history))
+    }
+
+    pub fn prompt_capabilities(&self) -> PromptCapabilities {
+        self.prompt_capabilities
+    }
+
+    pub fn available_commands(&self) -> &[AvailableCommand] {
+        &self.available_commands
     }
 
     pub fn config_options(&self) -> &[ConfigOption] {
@@ -231,6 +291,7 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn start_with_prompt(
         &mut self,
         store: &Store,
@@ -238,21 +299,31 @@ impl Session {
         text: &str,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
+        self.start_with_submission(store, agent, PromptSubmission::text_only(text), wake)
+    }
+
+    pub fn start_with_submission(
+        &mut self,
+        store: &Store,
+        agent: &Agent,
+        submission: PromptSubmission,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
         if self.phase != Phase::Draft {
             return Err("Session has already started".into());
         }
-        if text.trim().is_empty() {
+        if submission.is_empty() {
             return Err("Enter a prompt".into());
         }
         if agent.name != self.history.agent {
             return Err("Agent configuration does not match this session".into());
         }
         if self.history.auto_title {
-            self.history.title = derive_title(text);
+            self.history.title = derive_title(&submission.title_source());
             self.history.auto_title = false;
         }
         self.ensure_persisted(store)?;
-        self.pending_prompt = Some(text.to_owned());
+        self.pending_prompt = Some(submission);
         self.connect(agent, wake);
         Ok(())
     }
@@ -284,7 +355,12 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub fn take_failed_prompt(&mut self) -> Option<String> {
+        self.failed_prompt.take().map(|sub| sub.text)
+    }
+
+    pub fn take_failed_submission(&mut self) -> Option<PromptSubmission> {
         self.failed_prompt.take()
     }
 
@@ -324,6 +400,8 @@ impl Session {
         }
         self.client = None;
         self.requests.clear();
+        self.prompt_capabilities = PromptCapabilities::default();
+        self.available_commands.clear();
         self.config_options.clear();
         self.in_flight_config = None;
         self.startup_config_queue.clear();
@@ -358,6 +436,8 @@ impl Session {
         }
         self.client = None;
         self.requests.clear();
+        self.prompt_capabilities = PromptCapabilities::default();
+        self.available_commands.clear();
         self.config_options.clear();
         self.in_flight_config = None;
         self.startup_config_queue.clear();
@@ -370,6 +450,8 @@ impl Session {
     pub fn stop_and_delete(&mut self, store: &Store) -> Result<(), String> {
         self.client = None;
         self.requests.clear();
+        self.prompt_capabilities = PromptCapabilities::default();
+        self.available_commands.clear();
         self.config_options.clear();
         self.in_flight_config = None;
         self.startup_config_queue.clear();
@@ -392,21 +474,29 @@ impl Session {
             .ok_or_else(|| "Agent disconnected".into())
     }
 
+    #[cfg(test)]
     pub fn prompt(&mut self, text: &str) -> Result<(), String> {
-        if self.phase != Phase::Ready || text.trim().is_empty() {
+        self.prompt_submission(PromptSubmission::text_only(text))
+    }
+
+    pub fn prompt_submission(&mut self, submission: PromptSubmission) -> Result<(), String> {
+        if self.phase != Phase::Ready || submission.is_empty() {
             return Err("Wait for a ready session and enter a prompt".into());
         }
         if self.in_flight_config.is_some() {
             return Err("Wait for the current setting change to finish".into());
         }
-        self.client()?.prompt(text)?;
+        self.client()?.prompt_parts(&submission.parts)?;
         if self.history.auto_title && self.history.messages.is_empty() {
-            self.history.title = derive_title(text);
+            self.history.title = derive_title(&submission.title_source());
             self.history.auto_title = false;
         }
         self.phase = Phase::Running;
         self.turn_started = Some(Instant::now());
-        self.history.messages.push(Message::User(text.into()));
+        self.history.messages.push(Message::User(UserMessage::new(
+            submission.text,
+            submission.saved_attachments,
+        )));
         let idx = self.history.messages.len() - 1;
         self.touch_message(idx);
         self.history.updated_at = now_millis();
@@ -610,21 +700,34 @@ impl Session {
             return;
         }
         if let Some(prompt) = self.pending_prompt.take()
-            && let Err(error) = self.prompt(&prompt)
+            && let Err(error) = self.prompt_submission(prompt.clone())
         {
-            let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
-            self.client = None;
-            self.config_options.clear();
-            self.in_flight_config = None;
-            self.startup_config_queue.clear();
-            self.failed_prompt = Some(prompt);
-            self.phase = Phase::Disconnected { error, stderr };
-            outcome.failed = true;
+            if self.client.is_some() && !error.contains("ACP writer is closed") {
+                self.failed_prompt = Some(prompt);
+                outcome.prompt_error = Some(error);
+            } else {
+                let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
+                self.client = None;
+                self.prompt_capabilities = PromptCapabilities::default();
+                self.available_commands.clear();
+                self.config_options.clear();
+                self.in_flight_config = None;
+                self.startup_config_queue.clear();
+                self.failed_prompt = Some(prompt);
+                self.phase = Phase::Disconnected { error, stderr };
+                outcome.failed = true;
+            }
         }
     }
 
     pub(crate) fn apply(&mut self, event: Event, outcome: &mut PollOutcome) {
         match event {
+            Event::PromptCapabilities(caps) => {
+                self.prompt_capabilities = caps;
+            }
+            Event::AvailableCommands(commands) => {
+                self.available_commands = commands;
+            }
             Event::Ready(id) => {
                 let was_new = self.history.remote.is_none();
                 self.history.remote = Some(id);
@@ -693,6 +796,8 @@ impl Session {
             Event::Failed(error) => {
                 let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
                 self.requests.clear();
+                self.prompt_capabilities = PromptCapabilities::default();
+                self.available_commands.clear();
                 self.config_options.clear();
                 self.in_flight_config = None;
                 self.startup_config_queue.clear();
@@ -1528,4 +1633,88 @@ fn legacy_models_and_modes_switch_via_session_api_and_handle_current_mode_update
     }
     // Live current_mode_update switched mode back to Code cleanly.
     assert_eq!(session.history.config_display("mode"), Some("Code"));
+}
+
+#[test]
+fn session_tracks_capabilities_commands_and_preserves_submission_on_capability_error() {
+    use crate::storage::AttachmentKind;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":false,"embeddedContext":true}}}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cmd-1"}}';"#,
+        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cmd-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"branch"}}]}}}' ;"#,
+        "read prompt;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';"#,
+        "sleep 5",
+    );
+    let agent = Agent {
+        name: "NoImages".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+    };
+    let mut session = Session::draft(dir.path().into(), "NoImages".into());
+    let submission = PromptSubmission {
+        text: "Look at this".into(),
+        parts: vec![
+            PromptPart::Text("Look at this".into()),
+            PromptPart::Image {
+                name: "clip.png".into(),
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+                uri: None,
+            },
+        ],
+        saved_attachments: vec![SavedAttachment {
+            name: "clip.png".into(),
+            kind: AttachmentKind::Image,
+            path: None,
+            mime_type: Some("image/png".into()),
+            bytes: Some(3),
+        }],
+    };
+    session
+        .start_with_submission(&store, &agent, submission.clone(), || {})
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut prompt_error = None;
+    while session.phase != Phase::Ready || session.available_commands().is_empty() {
+        let out = session.poll();
+        if out.prompt_error.is_some() {
+            prompt_error = out.prompt_error;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Agent rejected image capability without disconnecting the session!
+    assert_eq!(session.phase, Phase::Ready);
+    assert!(
+        prompt_error
+            .as_deref()
+            .is_some_and(|e| e.contains("does not advertise image")),
+        "got {prompt_error:?}"
+    );
+    assert_eq!(session.take_failed_submission(), Some(submission));
+    assert!(!session.prompt_capabilities().image);
+    assert!(session.prompt_capabilities().embedded_context);
+    assert_eq!(session.available_commands().len(), 1);
+    assert_eq!(session.available_commands()[0].name, "review");
+
+    // Text-only prompt still succeeds on the live session.
+    session.prompt("Text fallback").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase != Phase::Ready {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        session.history.messages.first(),
+        Some(Message::User(m)) if m.text == "Text fallback" && m.attachments.is_empty()
+    ));
 }

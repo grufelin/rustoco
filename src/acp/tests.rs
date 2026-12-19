@@ -1161,3 +1161,282 @@ fn load_session_parses_config_and_rejects_config_changes_during_running_turn() {
     assert!(client.set_mode("code").is_err());
     assert!(client.set_model("m2").is_err());
 }
+
+#[test]
+fn parses_prompt_capabilities_and_available_commands_updates() {
+    assert_eq!(
+        session::parse_prompt_capabilities(&json!({ "protocolVersion": 1 })),
+        None
+    );
+    assert_eq!(
+        session::parse_prompt_capabilities(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "promptCapabilities": {
+                    "image": true,
+                    "audio": false,
+                    "embeddedContext": true
+                }
+            }
+        })),
+        Some(PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true,
+        })
+    );
+
+    let event = session::update_event(&json!({
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [
+            {
+                "name": "/review",
+                "description": "Review code changes",
+                "input": { "hint": "commit or path" }
+            },
+            {
+                "name": "test",
+                "description": "Run tests",
+                "input": { "hint": "   " }
+            },
+            {
+                "name": "   ",
+                "description": "Ignored blank name"
+            }
+        ]
+    }));
+    assert_eq!(
+        event,
+        Some(Event::AvailableCommands(vec![
+            AvailableCommand {
+                name: "review".into(),
+                description: "Review code changes".into(),
+                input_hint: Some("commit or path".into()),
+            },
+            AvailableCommand {
+                name: "test".into(),
+                description: "Run tests".into(),
+                input_hint: None,
+            },
+        ]))
+    );
+
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": []
+        })),
+        Some(Event::AvailableCommands(vec![]))
+    );
+}
+
+#[test]
+fn encodes_prompt_blocks_for_text_images_resources_and_guards() {
+    assert_eq!(encode_base64(b""), "");
+    assert_eq!(encode_base64(b"f"), "Zg==");
+    assert_eq!(encode_base64(b"fo"), "Zm8=");
+    assert_eq!(encode_base64(b"foo"), "Zm9v");
+    assert_eq!(encode_base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+
+    let dir = tempfile::tempdir().unwrap();
+    let text_file = dir.path().join("hello world.rs");
+    std::fs::write(&text_file, "fn main() {}\n").unwrap();
+    let bin_file = dir.path().join("blob.bin");
+    std::fs::write(&bin_file, [0x00, 0xff, 0x10, 0x20]).unwrap();
+    let big_file = dir.path().join("big.txt");
+    std::fs::write(&big_file, vec![b'a'; MAX_EMBEDDED_TEXT_BYTES + 16]).unwrap();
+    let subdir = dir.path().join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+
+    let uri = path_to_file_uri(&text_file);
+    assert!(uri.starts_with("file:///"));
+    assert!(uri.ends_with("hello%20world.rs"), "got {uri}");
+
+    // 1. With image + embeddedContext enabled: text + image + embedded resource + binary/oversize/dir fallback links.
+    let full_caps = PromptCapabilities {
+        image: true,
+        audio: false,
+        embedded_context: true,
+    };
+    let blocks = encode_prompt_blocks(
+        &[
+            PromptPart::Text("Check these".into()),
+            PromptPart::Image {
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+                uri: None,
+            },
+            PromptPart::File {
+                path: text_file.clone(),
+                name: "hello world.rs".into(),
+                mime_type: None,
+            },
+            PromptPart::File {
+                path: bin_file.clone(),
+                name: "blob.bin".into(),
+                mime_type: None,
+            },
+            PromptPart::File {
+                path: big_file.clone(),
+                name: "big.txt".into(),
+                mime_type: None,
+            },
+            PromptPart::File {
+                path: subdir.clone(),
+                name: "nested".into(),
+                mime_type: None,
+            },
+        ],
+        full_caps,
+    )
+    .unwrap();
+    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks[0], json!({ "type": "text", "text": "Check these" }));
+    assert_eq!(
+        blocks[1],
+        json!({ "type": "image", "data": "AQID", "mimeType": "image/png" })
+    );
+    assert_eq!(blocks[2]["type"], "resource");
+    assert_eq!(blocks[2]["resource"]["text"], "fn main() {}\n");
+    assert_eq!(blocks[2]["resource"]["mimeType"], "text/x-rust");
+    assert_eq!(blocks[3]["type"], "resource_link");
+    assert!(
+        blocks[3]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Binary file")
+    );
+    assert_eq!(blocks[4]["type"], "resource_link");
+    assert!(
+        blocks[4]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Exceeds inline limit")
+    );
+    assert_eq!(blocks[5]["type"], "resource_link");
+    assert_eq!(blocks[5]["description"], "Directory");
+
+    // 2. Without embeddedContext: text file becomes resource_link.
+    let link_blocks = encode_prompt_blocks(
+        &[PromptPart::File {
+            path: text_file.clone(),
+            name: "hello world.rs".into(),
+            mime_type: None,
+        }],
+        PromptCapabilities::default(),
+    )
+    .unwrap();
+    assert_eq!(link_blocks.len(), 1);
+    assert_eq!(link_blocks[0]["type"], "resource_link");
+    assert_eq!(link_blocks[0]["name"], "hello world.rs");
+    assert_eq!(link_blocks[0]["mimeType"], "text/x-rust");
+
+    // 3. Image rejected cleanly when promptCapabilities.image is false.
+    let err = encode_prompt_blocks(
+        &[PromptPart::Image {
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            data: vec![1, 2, 3],
+            uri: None,
+        }],
+        PromptCapabilities::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("does not advertise image"), "got {err}");
+
+    // 4. Oversized image rejected without hanging.
+    let oversize_err = encode_prompt_blocks(
+        &[PromptPart::Image {
+            name: "huge.png".into(),
+            mime_type: "image/png".into(),
+            data: vec![0u8; MAX_IMAGE_ATTACHMENT_BYTES + 1],
+            uri: None,
+        }],
+        full_caps,
+    )
+    .unwrap_err();
+    assert!(oversize_err.contains("exceeds"), "got {oversize_err}");
+}
+
+#[test]
+fn prompt_capabilities_available_commands_and_structured_prompt_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("notes.txt");
+    std::fs::write(&sample, "hello from file\n").unwrap();
+    let capture = dir.path().join("captured-prompt.json");
+
+    let script = format!(
+        concat!(
+            "read _;",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":true,"embeddedContext":true}}}}}}}}';"#,
+            "read _;",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"cap-1"}}}}';"#,
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"cap-1","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"review","description":"Review diff","input":{{"hint":"target"}}}}]}}}}}}';"#,
+            "read -r prompt_line;",
+            "printf '%s' \"$prompt_line\" > {};",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}';"#,
+            "sleep 5"
+        ),
+        capture.display()
+    );
+    let (wake, wakes) = mpsc::channel();
+    let args = vec!["-c".into(), script];
+    let mut client = Client::spawn("/bin/sh", &args, dir.path(), None, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+
+    assert_eq!(
+        event(&client, &wakes),
+        Event::PromptCapabilities(PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true,
+        })
+    );
+    assert_eq!(event(&client, &wakes), Event::Ready("cap-1".into()));
+    assert_eq!(
+        client.prompt_capabilities(),
+        PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true,
+        }
+    );
+    assert_eq!(
+        event(&client, &wakes),
+        Event::AvailableCommands(vec![AvailableCommand {
+            name: "review".into(),
+            description: "Review diff".into(),
+            input_hint: Some("target".into()),
+        }])
+    );
+
+    client
+        .prompt_parts(&[
+            PromptPart::Text("Inspect attached".into()),
+            PromptPart::Image {
+                name: "clip.png".into(),
+                mime_type: "image/png".into(),
+                data: b"PNG".to_vec(),
+                uri: None,
+            },
+            PromptPart::File {
+                path: sample.clone(),
+                name: "notes.txt".into(),
+                mime_type: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(event(&client, &wakes), Event::Finished("end_turn".into()));
+
+    let wire: Value = serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+    let blocks = wire["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["data"], encode_base64(b"PNG"));
+    assert_eq!(blocks[2]["type"], "resource");
+    assert_eq!(blocks[2]["resource"]["text"], "hello from file\n");
+}

@@ -822,7 +822,7 @@ fn live_running_spinner_respects_reduced_motion_and_scroll_preserves_place_while
     // Build a tall conversation so the transcript overflows the viewport.
     let mut messages = Vec::new();
     for i in 0..24 {
-        messages.push(Message::User(format!("Prompt number {i}")));
+        messages.push(Message::User(format!("Prompt number {i}").into()));
         messages.push(Message::Assistant(format!(
             "Detailed assistant reply {i} with enough content to fill vertical space cleanly.\n\nSecond paragraph for item {i}."
         )));
@@ -1820,4 +1820,399 @@ fn composer_pickers_hide_unadvertised_disable_while_running_and_fit_narrow_windo
     );
     click(&mut rt, "composer-config-model");
     assert!(rt.find("composer-config-option-0").is_none());
+}
+
+#[test]
+fn composer_attachments_chips_persist_per_session_paste_and_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "repo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: Some("Local".into()),
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "Local".into(),
+            program: "/bin/true".into(),
+            args: vec![],
+        }])
+        .unwrap();
+    for (idx, title) in ["Session A", "Session B"].iter().enumerate() {
+        store
+            .create(&History {
+                title: (*title).into(),
+                cwd: repo.canonicalize().unwrap(),
+                agent: "Local".into(),
+                remote: Some(format!("rem-{idx}")),
+                messages: vec![Message::User("Hello".into())],
+                auto_title: false,
+                updated_at: 100 + idx as u64,
+                config: vec![],
+            })
+            .unwrap();
+    }
+
+    let mut rt = boot(Store(dir.path().into()));
+    assert_eq!(rt.state.page, Page::Session(0));
+
+    // Open Attach popover, validate invalid path error, then add a relative project file.
+    click(&mut rt, "composer-attach");
+    assert!(rt.find("attach-path-input").is_some());
+    type_text(&mut rt, "missing.rs");
+    click(&mut rt, "attach-path-confirm");
+    assert!(rt.find("attach-error").is_some());
+
+    rt.update(|app, _| app.attach_path_input = TextEdit::new("src/lib.rs"));
+    advance(&mut rt, 0.05);
+    click(&mut rt, "attach-path-confirm");
+    assert!(rt.find("composer-attachments").is_some());
+    assert!(rt.find("attachment-chip-0").is_some());
+
+    // Paste a PNG image via Rune's ClipboardContent hook.
+    let png = [
+        &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+        &[0, 0, 0, 2, 0, 0, 0, 3],
+    ]
+    .concat();
+    let clip_img = rune::ClipboardImage::from_png(png).unwrap();
+    let clip = rune::ClipboardContent::new("").with_image(clip_img);
+    rt.update(move |app, tx| {
+        assert!(app.handle_composer_paste(&clip, tx));
+    });
+    advance(&mut rt, 0.05);
+    assert!(rt.find("attachment-chip-1").is_some());
+    assert_eq!(rt.state.find_session(0).unwrap().attachments.len(), 2);
+
+    // Also type draft text and verify both draft and attachments stay isolated per session.
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Check attached");
+    click(&mut rt, "session-1");
+    assert_eq!(rt.state.page, Page::Session(1));
+    assert!(rt.find("composer-attachments").is_none());
+    assert!(rt.state.find_session(1).unwrap().attachments.is_empty());
+
+    click(&mut rt, "session-0");
+    assert_eq!(
+        rt.state.find_session(0).unwrap().draft.text,
+        "Check attached"
+    );
+    assert_eq!(rt.state.find_session(0).unwrap().attachments.len(), 2);
+    assert!(rt.find("attachment-chip-0").is_some());
+    assert!(rt.find("attachment-chip-1").is_some());
+
+    // Remove the first attachment chip via its × button.
+    click(&mut rt, "attachment-remove-0");
+    assert_eq!(rt.state.find_session(0).unwrap().attachments.len(), 1);
+    assert!(rt.find("attachment-chip-0").is_some());
+    assert!(rt.find("attachment-chip-1").is_none());
+}
+
+#[test]
+fn composer_at_mentions_shift_enter_and_structured_acp_send() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+    fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo.join("src/view.rs"), "// view file\n").unwrap();
+    fs::write(repo.join("ignored.log"), "do not index\n").unwrap();
+
+    let capture = dir.path().join("captured-prompt.json");
+    let script = format!(
+        concat!(
+            "read _;",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":true,"embeddedContext":true}}}}}}}}';"#,
+            "read _;",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"mention-1"}}}}';"#,
+            "read -r prompt_line;",
+            "printf '%s' \"$prompt_line\" > {};",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"mention-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Reviewed view"}}}}}}}}';"#,
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}';"#,
+            "sleep 5"
+        ),
+        capture.display()
+    );
+
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "repo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: Some("MentionAgent".into()),
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "MentionAgent".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+        }])
+        .unwrap();
+
+    let mut rt = boot(Store(dir.path().into()));
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Check @vi");
+
+    // Wait for background project indexer to populate suggestions.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.find("suggest-item-0").is_none() {
+        advance(&mut rt, 0.05);
+        assert!(
+            Instant::now() < deadline,
+            "mention popover did not populate"
+        );
+    }
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("suggest-item-0") && e.label.as_deref() == Some("src/view.rs")
+    }));
+
+    // Enter while popover is open accepts the suggestion without submitting the prompt!
+    rt.key(KeyEvent::from(Key::Enter));
+    advance(&mut rt, 0.05);
+    assert!(rt.find("composer-suggest-list").is_none());
+    let active = rt.state.active_session_id().unwrap();
+    assert_eq!(
+        rt.state.find_session(active).unwrap().draft.text,
+        "Check @src/view.rs "
+    );
+    assert_eq!(
+        rt.state.find_session(active).unwrap().session.phase,
+        Phase::Draft
+    );
+
+    // Shift+Enter inserts a newline without submitting.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    advance(&mut rt, 0.05);
+    type_text(&mut rt, "please");
+    assert_eq!(
+        rt.state.find_session(active).unwrap().draft.text,
+        "Check @src/view.rs \nplease"
+    );
+    assert_eq!(
+        rt.state.find_session(active).unwrap().session.phase,
+        Phase::Draft
+    );
+
+    // Plain Enter now submits the prompt and encodes the @ mention as an embedded ACP resource.
+    rt.key(KeyEvent::from(Key::Enter));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !capture.exists() || rt.state.find_session(active).unwrap().session.phase != Phase::Ready
+    {
+        advance(&mut rt, 0.05);
+        assert!(Instant::now() < deadline, "prompt did not finish");
+    }
+
+    let wire: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+    let blocks = wire["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "Check @src/view.rs \nplease");
+    assert_eq!(blocks[1]["type"], "resource");
+    assert_eq!(blocks[1]["resource"]["text"], "// view file\n");
+
+    // Transcript bubble renders the @ mention chip alongside the user message.
+    assert!(rt.find("message-attachment-0").is_some());
+}
+
+#[test]
+fn composer_slash_commands_and_skills_popover_navigation_and_escape() {
+    use crate::acp;
+    use crate::session::PollOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join(".agents/skills/review")).unwrap();
+    fs::create_dir_all(repo.join(".agents/skills/lint")).unwrap();
+    fs::write(
+        repo.join(".agents/skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Local duplicate\n---\nBody",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".agents/skills/lint/SKILL.md"),
+        "---\nname: lint\ndescription: Run project linter\n---\nBody",
+    )
+    .unwrap();
+
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "repo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: Some("Local".into()),
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "Local".into(),
+            program: "/bin/true".into(),
+            args: vec![],
+        }])
+        .unwrap();
+
+    let mut rt = boot(Store(dir.path().into()));
+    let active = rt.state.active_session_id().unwrap();
+    rt.update(|app, _| {
+        let mut out = PollOutcome::default();
+        let conv = app.find_session_mut(active).unwrap();
+        conv.session.phase = Phase::Ready;
+        conv.session.apply(
+            acp::Event::AvailableCommands(vec![
+                acp::AvailableCommand {
+                    name: "review".into(),
+                    description: "Review git diff".into(),
+                    input_hint: Some("branch".into()),
+                },
+                acp::AvailableCommand {
+                    name: "test".into(),
+                    description: "Run test suite".into(),
+                    input_hint: None,
+                },
+            ]),
+            &mut out,
+        );
+    });
+    advance(&mut rt, 0.05);
+
+    // Type `/` to trigger commands & skills popover.
+    click(&mut rt, "draft");
+    type_text(&mut rt, "/");
+    assert!(rt.find("composer-suggest-list").is_some());
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("suggest-item-0") && e.label.as_deref() == Some("/review")
+    }));
+    // ACP `review` must NOT be duplicated by local `review` skill; `lint` skill is present.
+    let review_count = rt
+        .elements()
+        .iter()
+        .filter(|e| e.label.as_deref() == Some("/review"))
+        .count();
+    assert_eq!(review_count, 1);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("/lint"))
+    );
+
+    // Down arrow moves selection, Escape dismisses without losing draft text.
+    rt.key(KeyEvent::from(Key::Down));
+    advance(&mut rt, 0.05);
+    assert_eq!(rt.state.suggest.as_ref().unwrap().selected, 1);
+    rt.key(KeyEvent::from(Key::Escape));
+    advance(&mut rt, 0.05);
+    assert!(rt.find("composer-suggest-list").is_none());
+    assert_eq!(rt.state.find_session(active).unwrap().draft.text, "/");
+
+    // Typing a fresh `/` query and pressing Tab inserts `/review ` cleanly.
+    rt.update(|app, _| {
+        app.find_session_mut(active).unwrap().draft.clear();
+        app.suggest_dismissed = None;
+    });
+    advance(&mut rt, 0.05);
+    click(&mut rt, "draft");
+    type_text(&mut rt, "/re");
+    assert!(rt.find("suggest-item-0").is_some());
+    rt.key(KeyEvent::from(Key::Tab));
+    advance(&mut rt, 0.05);
+    assert!(rt.find("composer-suggest-list").is_none());
+    assert_eq!(
+        rt.state.find_session(active).unwrap().draft.text,
+        "/review "
+    );
+}
+
+#[test]
+fn composer_unsupported_image_error_preserves_draft_and_attachment() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":false}}}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"no-img-1"}}';"#,
+        "sleep 5",
+    );
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "repo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: Some("TextOnly".into()),
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "TextOnly".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        }])
+        .unwrap();
+
+    let mut rt = boot(Store(dir.path().into()));
+    let active = rt.state.active_session_id().unwrap();
+    let png = [
+        &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+        &[0, 0, 0, 2, 0, 0, 0, 3],
+    ]
+    .concat();
+    let clip =
+        rune::ClipboardContent::new("").with_image(rune::ClipboardImage::from_png(png).unwrap());
+    rt.update(move |app, tx| {
+        assert!(app.handle_composer_paste(&clip, tx));
+    });
+    advance(&mut rt, 0.05);
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Describe this screenshot");
+    click(&mut rt, "send");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.find("error").is_none() {
+        advance(&mut rt, 0.05);
+        assert!(
+            Instant::now() < deadline,
+            "expected image unsupported error"
+        );
+    }
+    assert_eq!(
+        rt.state.find_session(active).unwrap().session.phase,
+        Phase::Ready
+    );
+    assert_eq!(
+        rt.state.find_session(active).unwrap().draft.text,
+        "Describe this screenshot"
+    );
+    assert_eq!(rt.state.find_session(active).unwrap().attachments.len(), 1);
+    assert!(rt.find("attachment-chip-0").is_some());
 }

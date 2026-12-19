@@ -96,9 +96,104 @@ pub enum ToolContent {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    File,
+    Image,
+    Mention,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedAttachment {
+    pub name: String,
+    pub kind: AttachmentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMessage {
+    pub text: String,
+    pub attachments: Vec<SavedAttachment>,
+}
+
+impl UserMessage {
+    pub fn new(text: impl Into<String>, attachments: Vec<SavedAttachment>) -> Self {
+        Self {
+            text: text.into(),
+            attachments,
+        }
+    }
+}
+
+impl From<&str> for UserMessage {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for UserMessage {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            attachments: Vec::new(),
+        }
+    }
+}
+
+impl Serialize for UserMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.attachments.is_empty() {
+            serializer.serialize_str(&self.text)
+        } else {
+            #[derive(Serialize)]
+            struct UserMessageWire<'a> {
+                text: &'a str,
+                attachments: &'a [SavedAttachment],
+            }
+            UserMessageWire {
+                text: &self.text,
+                attachments: &self.attachments,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UserMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum UserMessageWire {
+            Plain(String),
+            Rich {
+                #[serde(default)]
+                text: String,
+                #[serde(default)]
+                attachments: Vec<SavedAttachment>,
+            },
+        }
+        match UserMessageWire::deserialize(deserializer)? {
+            UserMessageWire::Plain(text) => Ok(Self {
+                text,
+                attachments: Vec::new(),
+            }),
+            UserMessageWire::Rich { text, attachments } => Ok(Self { text, attachments }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Message {
-    User(String),
+    User(UserMessage),
     Assistant(String),
     Thought(String),
     Plan {
@@ -736,4 +831,49 @@ fn legacy_projects_json_without_agent_defaults_deserializes() {
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].default_agent.as_deref(), Some("Codex"));
     assert!(projects[0].agent_defaults.is_empty());
+}
+
+#[test]
+fn user_message_with_attachments_round_trips_and_plain_stays_backwards_compatible() {
+    let plain = Message::User("Hello".into());
+    let plain_json = serde_json::to_value(&plain).unwrap();
+    assert_eq!(plain_json, serde_json::json!({"User": "Hello"}));
+    assert_eq!(
+        serde_json::from_value::<Message>(plain_json).unwrap(),
+        plain
+    );
+
+    let rich = Message::User(UserMessage::new(
+        "Inspect @src/main.rs",
+        vec![
+            SavedAttachment {
+                name: "screen.png".into(),
+                kind: AttachmentKind::Image,
+                path: Some("/tmp/screen.png".into()),
+                mime_type: Some("image/png".into()),
+                bytes: Some(2048),
+            },
+            SavedAttachment {
+                name: "src/main.rs".into(),
+                kind: AttachmentKind::Mention,
+                path: Some("/repo/src/main.rs".into()),
+                mime_type: Some("text/x-rust".into()),
+                bytes: None,
+            },
+        ],
+    ));
+    let rich_json = serde_json::to_value(&rich).unwrap();
+    assert_eq!(rich_json["User"]["text"], "Inspect @src/main.rs");
+    assert_eq!(
+        rich_json["User"]["attachments"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(serde_json::from_value::<Message>(rich_json).unwrap(), rich);
+
+    // Rich object omitting attachments field still loads cleanly.
+    let partial: Message = serde_json::from_value(serde_json::json!({
+        "User": { "text": "Only text" }
+    }))
+    .unwrap();
+    assert_eq!(partial, Message::User("Only text".into()));
 }

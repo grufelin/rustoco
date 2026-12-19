@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+mod composer_suggest;
 mod icons;
 mod live;
 mod platform;
+mod project_index;
 mod rendering;
 mod session;
 #[cfg(feature = "simulation")]
