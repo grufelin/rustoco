@@ -8,7 +8,7 @@ Rustoco is a standalone application. It owns agent orchestration, sessions, pers
 
 Support Linux for now. Design for other platforms by keeping path conventions, process launching and desktop integration out of session and conversation logic.
 
-On Linux, keep user data and settings in `$XDG_CONFIG_HOME/rustoco/`, defaulting to `~/.config/rustoco/`. The window rendering preference takes effect on restart. Use `RUNE_CPU_FIRST=auto` to recover from a bad renderer choice.
+On Linux, keep user data and settings in `$XDG_CONFIG_HOME/rustoco/`, defaulting to `~/.config/rustoco/`. Live appearance preferences (theme, text size, reduced motion) are saved in `appearance.json` and loaded on startup; missing or malformed files fall back safely to defaults. The window rendering preference (`rendering`) takes effect on restart. Use `RUNE_CPU_FIRST=auto` to recover from a bad renderer choice.
 
 ## Projects and sessions
 
@@ -16,7 +16,7 @@ Sessions are grouped under registered projects (`Project -> Session`) stored in 
 
 Each live session owns an ACP process. Route updates and permission replies by session even when the user switches conversations. Saved transcripts are local history. Resume an agent session only on request and report failures instead of silently starting a new conversation.
 
-Keep agent definitions in `agents.json` under the Rustoco config directory. Each entry in the array has a unique `name`, a `program` and optional `args` as an array of strings. Launch the executable directly. The session files under `sessions/` contain private transcripts.
+Keep custom agent definitions in `agents.json` under the Rustoco config directory. Each entry in the array has a unique `name`, a `program` and optional `args` as an array of strings. Launch the executable directly. Auto-discovered `PATH` agents are merged at load time without being written into `agents.json` unless overridden; malformed `agents.json` files are never overwritten by Settings edits or removals. The session files under `sessions/` contain private transcripts.
 
 ## Simulation
 
