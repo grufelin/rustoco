@@ -1,6 +1,6 @@
+use crate::shell::{Desktop, Overlay};
 use rune::{El, TextEdit, Tx, col};
 use rune_kit_core::{Kit, TextArea};
-use crate::shell::{Desktop, Overlay};
 
 pub struct Composer<S> {
     pub key: &'static str,
@@ -15,6 +15,15 @@ pub struct Composer<S> {
 
 impl<S: Desktop> Composer<S> {
     pub fn build(self, value: &TextEdit, k: &Kit) -> El {
+        self.build_with(value, k, |area| area)
+    }
+
+    pub fn build_with(
+        self,
+        value: &TextEdit,
+        k: &Kit,
+        configure: impl FnOnce(TextArea) -> TextArea,
+    ) -> El {
         let mut body = col().gap(8.).shrink_by(0.);
         if let Some(top) = self.top {
             body = body.child(top);
@@ -40,6 +49,7 @@ impl<S: Desktop> Composer<S> {
                 }
             });
         }
+        area = configure(area);
         body = body.child(area.build(k).key(self.key));
         if let Some(actions) = self.actions {
             body = body.child(actions);

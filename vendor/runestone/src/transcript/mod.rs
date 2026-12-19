@@ -95,6 +95,9 @@ impl Transcript {
                     let body = match &item.body {
                         Body::Assistant(content) => render(content, &surface.window),
                         Body::User(value) => surface.bubble(value),
+                        Body::UserWithAttachments { text, attachments } => {
+                            surface.bubble_with_attachments(text, attachments)
+                        }
                         Body::Attention {
                             title,
                             text,

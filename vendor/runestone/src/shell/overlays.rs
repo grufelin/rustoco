@@ -80,6 +80,7 @@ pub enum Overlay {
 pub struct Overlays {
     active: Option<Overlay>,
     anchor_override: Option<String>,
+    passive: bool,
     menu: Option<&'static str>,
     query: TextEdit,
     pub toast: Option<String>,
@@ -113,6 +114,7 @@ impl Overlays {
         }
         self.active = Some(overlay);
         self.anchor_override = None;
+        self.passive = false;
         self.menu = None;
         match overlay {
             Overlay::Palette => {
@@ -134,12 +136,27 @@ impl Overlays {
         self.anchor_override = Some(anchor.into());
     }
 
+    /// Open a non-blocking popover that keeps focus in the active input (e.g. autocomplete).
+    pub fn open_passive_popover(&mut self, id: &'static str, anchor: impl Into<String>) {
+        self.active = Some(Overlay::Popover { anchor: "", id });
+        self.anchor_override = Some(anchor.into());
+        self.passive = true;
+        self.menu = None;
+    }
+
+    pub fn is_passive(&self) -> bool {
+        self.passive && self.active.is_some()
+    }
+
     pub fn dismiss(&mut self, tx: &mut Tx) -> bool {
         if self.menu.take().is_some() {
             true
         } else if self.active.take().is_some() {
             self.anchor_override = None;
-            tx.restore_menu_return_focus();
+            let was_passive = std::mem::take(&mut self.passive);
+            if !was_passive {
+                tx.restore_menu_return_focus();
+            }
             true
         } else {
             self.toast.take().is_some()
@@ -238,7 +255,7 @@ pub(crate) fn layers<S: Desktop>(s: &S, cx: &mut Cx<S>) -> Vec<El> {
             };
             let anchor_key = overlays.anchor_override.as_deref().unwrap_or(anchor);
             let mut popup = Vec::new();
-            Popover::new("popup")
+            let mut popover = Popover::new("popup")
                 .anchor_key(anchor_key)
                 .open(true)
                 .placement(panel.placement)
@@ -253,8 +270,11 @@ pub(crate) fn layers<S: Desktop>(s: &S, cx: &mut Cx<S>) -> Vec<El> {
                             stick_bottom: false,
                         })
                         .child(panel.body),
-                )
-                .build_overlay(&k, &mut popup);
+                );
+            if overlays.passive {
+                popover = popover.non_blocking_dismiss(true);
+            }
+            popover.build_overlay(&k, &mut popup);
             if overlays.menu().is_some() && !panel.menus.is_empty() {
                 popup.push(scrim_tx("popup-menu-scrim", |s: &mut S, _| {
                     s.shell_mut().overlays.close_menu();

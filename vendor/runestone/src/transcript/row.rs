@@ -25,6 +25,10 @@ impl<T> Row<T> {
 
 pub enum Body<T = String> {
     User(String),
+    UserWithAttachments {
+        text: String,
+        attachments: Vec<String>,
+    },
     Assistant(T),
     Attention {
         title: String,
@@ -172,6 +176,41 @@ impl Surfaces {
                 .fill(k.c.info.bg)
                 .radius(15.),
         )
+    }
+    pub fn bubble_with_attachments(&self, value: &str, attachments: &[String]) -> El {
+        if attachments.is_empty() {
+            return self.bubble(value);
+        }
+        let k = &self.window;
+        let mut chips = row().gap(6.).flex_wrap();
+        for (idx, label) in attachments.iter().enumerate() {
+            chips = chips.child(
+                text(label)
+                    .key(format!("message-attachment-{idx}"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_strong)
+                    .px(8.)
+                    .py(3.)
+                    .fill(k.c.page)
+                    .border(1., k.c.border_muted)
+                    .radius(6.)
+                    .max_w(240.)
+                    .truncate(),
+            );
+        }
+        let mut inner = col()
+            .key("message")
+            .max_w(660.)
+            .gap(8.)
+            .px(16.)
+            .py(11.)
+            .fill(k.c.info.bg)
+            .radius(15.)
+            .child(chips);
+        if !value.trim().is_empty() {
+            inner = inner.child(plain_text(value, k));
+        }
+        col().w_full().items_end().pl(36.).child(inner)
     }
     pub fn notice(&self, title: &str, value: &str, status: Status) -> El {
         let k = &self.card;
