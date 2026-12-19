@@ -10,7 +10,9 @@ Support Linux for now. Design for other platforms by keeping path conventions, p
 
 On Linux, keep user data and settings in `$XDG_CONFIG_HOME/rustoco/`, defaulting to `~/.config/rustoco/`. The window rendering preference takes effect on restart. Use `RUNE_CPU_FIRST=auto` to recover from a bad renderer choice.
 
-## Sessions
+## Projects and sessions
+
+Sessions are grouped under registered projects (`Project -> Session`) stored in `projects.json` under the Rustoco config directory. Each entry stores an `id`, display `name`, canonical directory `path`, `expanded` state and optional `default_agent`. Existing sessions under `sessions/` belong to the project matching their `cwd`; when `projects.json` is absent on startup, existing session directories auto-register, and any unmatched sessions remain accessible under "Other sessions". Removing a project never deletes user files on disk.
 
 Each live session owns an ACP process. Route updates and permission replies by session even when the user switches conversations. Saved transcripts are local history. Resume an agent session only on request and report failures instead of silently starting a new conversation.
 
