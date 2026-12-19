@@ -79,6 +79,7 @@ pub enum Overlay {
 #[derive(Default)]
 pub struct Overlays {
     active: Option<Overlay>,
+    anchor_override: Option<String>,
     menu: Option<&'static str>,
     query: TextEdit,
     pub toast: Option<String>,
@@ -111,6 +112,7 @@ impl Overlays {
             tx.save_menu_return_focus();
         }
         self.active = Some(overlay);
+        self.anchor_override = None;
         self.menu = None;
         match overlay {
             Overlay::Palette => {
@@ -126,10 +128,17 @@ impl Overlays {
         }
     }
 
+    /// Open a popover anchored to a dynamic element key (e.g. a row menu button).
+    pub fn open_popover_at(&mut self, id: &'static str, anchor: impl Into<String>, tx: &mut Tx) {
+        self.open(Overlay::Popover { anchor: "", id }, tx);
+        self.anchor_override = Some(anchor.into());
+    }
+
     pub fn dismiss(&mut self, tx: &mut Tx) -> bool {
         if self.menu.take().is_some() {
             true
         } else if self.active.take().is_some() {
+            self.anchor_override = None;
             tx.restore_menu_return_focus();
             true
         } else {
@@ -227,9 +236,10 @@ pub(crate) fn layers<S: Desktop>(s: &S, cx: &mut Cx<S>) -> Vec<El> {
                 Overlay::Popover { id, .. } => s.popover(id, cx),
                 _ => commands(s, &k, false).into(),
             };
+            let anchor_key = overlays.anchor_override.as_deref().unwrap_or(anchor);
             let mut popup = Vec::new();
             Popover::new("popup")
-                .anchor_key(anchor)
+                .anchor_key(anchor_key)
                 .open(true)
                 .placement(panel.placement)
                 .width(panel.width)
