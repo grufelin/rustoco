@@ -1,10 +1,9 @@
 mod forms;
-mod icons;
 mod transcript;
 mod view;
 
 use crate::{
-    platform,
+    icons, platform,
     rendering::RenderPreference,
     session::{Phase, Session},
     storage::{

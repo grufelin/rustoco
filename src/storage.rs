@@ -13,6 +13,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pending() -> String {
+    "pending".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Agent {
     pub name: String,
@@ -56,18 +60,73 @@ impl Project {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default = "default_pending")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolLocation {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolContent {
+    Text {
+        text: String,
+    },
+    Diff {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Terminal {
+        id: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Message {
     User(String),
     Assistant(String),
     Thought(String),
+    Plan {
+        #[serde(default)]
+        entries: Vec<PlanEntry>,
+    },
     Tool {
         id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
         status: String,
+        #[serde(default)]
         detail: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<ToolLocation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
     },
     Notice(String),
+    TurnEnd {
+        stop_reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
 }
 
 /// Only durable conversation data belongs here. Permission requests are scoped
@@ -375,7 +434,19 @@ fn legacy_history_without_new_fields_deserializes_and_sorts_by_recency() {
     let legacy_path = sessions_dir.join("session-legacy.json");
     fs::write(
         &legacy_path,
-        r#"{"title":"Old thread","cwd":"/tmp","agent":"OpenCode","remote":null,"messages":[]}"#,
+        r#"{
+            "title":"Old thread",
+            "cwd":"/tmp",
+            "agent":"OpenCode",
+            "remote":null,
+            "messages":[
+                {"User":"Check files"},
+                {"Thought":"Looking around"},
+                {"Tool":{"id":"t1","title":"Read","status":"completed","detail":"contents"}},
+                {"Assistant":"Done"},
+                {"Notice":"cancelled"}
+            ]
+        }"#,
     )
     .unwrap();
     let loaded = store.histories().unwrap();
@@ -384,6 +455,98 @@ fn legacy_history_without_new_fields_deserializes_and_sorts_by_recency() {
     assert_eq!(history.title, "Old thread");
     assert!(!history.auto_title);
     assert!(history.updated_at > 0);
+    assert_eq!(
+        history.messages,
+        vec![
+            Message::User("Check files".into()),
+            Message::Thought("Looking around".into()),
+            Message::Tool {
+                id: "t1".into(),
+                title: "Read".into(),
+                kind: None,
+                status: "completed".into(),
+                detail: "contents".into(),
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                exit_code: None,
+            },
+            Message::Assistant("Done".into()),
+            Message::Notice("cancelled".into()),
+        ]
+    );
+}
+
+#[test]
+fn rich_messages_round_trip_through_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let history = History {
+        title: "Rich trace".into(),
+        cwd: dir.path().into(),
+        agent: "Codex".into(),
+        remote: Some("remote-1".into()),
+        messages: vec![
+            Message::User("Fix bug".into()),
+            Message::Plan {
+                entries: vec![
+                    PlanEntry {
+                        content: "Read parser".into(),
+                        status: "completed".into(),
+                        priority: Some("high".into()),
+                    },
+                    PlanEntry {
+                        content: "Patch bug".into(),
+                        status: "in_progress".into(),
+                        priority: None,
+                    },
+                ],
+            },
+            Message::Tool {
+                id: "call-1".into(),
+                title: "Edit parser".into(),
+                kind: Some("edit".into()),
+                status: "completed".into(),
+                detail: String::new(),
+                locations: vec![ToolLocation {
+                    path: "src/parser.rs".into(),
+                    line: Some(18),
+                }],
+                content: vec![
+                    ToolContent::Diff {
+                        path: "src/parser.rs".into(),
+                        old_text: Some("old\n".into()),
+                        new_text: "new\n".into(),
+                    },
+                    ToolContent::Text {
+                        text: "Updated 1 file".into(),
+                    },
+                    ToolContent::Terminal {
+                        id: "term-1".into(),
+                    },
+                ],
+                raw_input: Some("{\"path\":\"src/parser.rs\"}".into()),
+                raw_output: Some("ok".into()),
+                exit_code: Some(0),
+            },
+            Message::TurnEnd {
+                stop_reason: "end_turn".into(),
+                duration_ms: Some(1500),
+            },
+        ],
+        auto_title: false,
+        updated_at: 42,
+    };
+    let path = store.create(&history).unwrap();
+    let loaded = store.histories().unwrap();
+    let restored = loaded
+        .into_iter()
+        .find(|(p, _)| p == &path)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(restored.messages, history.messages);
 }
 
 #[test]

@@ -59,21 +59,31 @@ fn prompt_permission_and_cancellation_over_stdio() {
     assert_eq!(event(&client, &wakes), Event::Thought("thinking".into()));
     assert_eq!(
         event(&client, &wakes),
-        Event::Tool {
+        Event::Tool(ToolUpdate {
             id: "edit".into(),
             title: Some("Change file".into()),
+            kind: None,
             status: Some("pending".into()),
-            detail: None,
-        }
+            locations: None,
+            content: None,
+            raw_input: None,
+            raw_output: None,
+            exit_code: None,
+        })
     );
     assert_eq!(
         event(&client, &wakes),
-        Event::Tool {
+        Event::Tool(ToolUpdate {
             id: "edit".into(),
             title: None,
+            kind: None,
             status: Some("completed".into()),
-            detail: Some("updated".into()),
-        }
+            locations: None,
+            content: Some(vec![ToolContent::Text("updated".into())]),
+            raw_input: None,
+            raw_output: None,
+            exit_code: None,
+        })
     );
     let Event::Permission { id, title, options } = event(&client, &wakes) else {
         panic!("missing permission request");
@@ -385,5 +395,168 @@ fn session_restores_history_without_duplicating_agent_replay() {
     assert_eq!(
         restored.messages,
         [Message::Assistant("existing history".into())]
+    );
+}
+
+#[test]
+fn decodes_plan_updates_including_clear_and_unknown_fields() {
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Inspect codebase", "status": "completed", "priority": "high" },
+                { "content": "Write tests", "status": "in_progress" },
+                { "content": "Verify future status", "status": "blocked", "priority": "urgent" },
+                { "status": "pending" }
+            ]
+        })),
+        Some(Event::Plan(vec![
+            PlanEntry {
+                content: "Inspect codebase".into(),
+                status: "completed".into(),
+                priority: Some("high".into()),
+            },
+            PlanEntry {
+                content: "Write tests".into(),
+                status: "in_progress".into(),
+                priority: None,
+            },
+            PlanEntry {
+                content: "Verify future status".into(),
+                status: "blocked".into(),
+                priority: Some("urgent".into()),
+            },
+        ]))
+    );
+
+    // Empty entries list explicitly clears the plan.
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "plan",
+            "entries": []
+        })),
+        Some(Event::Plan(vec![]))
+    );
+
+    // Malformed plan without entries array is ignored safely.
+    assert_eq!(
+        session::update_event(&json!({ "sessionUpdate": "plan" })),
+        None
+    );
+}
+
+#[test]
+fn decodes_rich_tool_calls_diffs_partial_patches_and_ignores_unknowns() {
+    // Rich initial tool_call with kind, locations, rawInput, and default pending status.
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Run cargo test",
+            "kind": "execute",
+            "locations": [
+                { "path": "src/main.rs", "line": 12 },
+                { "path": "Cargo.toml" },
+                { "path": "" }
+            ],
+            "rawInput": { "command": "cargo test --offline" }
+        })),
+        Some(Event::Tool(ToolUpdate {
+            id: "call-1".into(),
+            title: Some("Run cargo test".into()),
+            kind: Some("execute".into()),
+            status: Some("pending".into()),
+            locations: Some(vec![
+                ToolLocation {
+                    path: "src/main.rs".into(),
+                    line: Some(12),
+                },
+                ToolLocation {
+                    path: "Cargo.toml".into(),
+                    line: None,
+                },
+            ]),
+            content: None,
+            raw_input: Some("{\n  \"command\": \"cargo test --offline\"\n}".into()),
+            raw_output: None,
+            exit_code: None,
+        }))
+    );
+
+    // Partial tool_call_update leaves omitted fields as None and decodes diff + text + terminal.
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-2",
+            "status": "completed",
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "Applied patch" } },
+                {
+                    "type": "diff",
+                    "path": "src/lib.rs",
+                    "oldText": "fn a() {}\n",
+                    "newText": "fn a() { println!(\"hi\"); }\n"
+                },
+                {
+                    "type": "diff",
+                    "path": "src/new.rs",
+                    "oldText": null,
+                    "newText": "pub fn fresh() {}\n"
+                },
+                { "type": "terminal", "terminalId": "term-7" },
+                { "type": "unknown_future_block", "data": 123 }
+            ],
+            "rawOutput": { "exitCode": 2, "stderr": "boom" }
+        })),
+        Some(Event::Tool(ToolUpdate {
+            id: "call-2".into(),
+            title: None,
+            kind: None,
+            status: Some("completed".into()),
+            locations: None,
+            content: Some(vec![
+                ToolContent::Text("Applied patch".into()),
+                ToolContent::Diff {
+                    path: "src/lib.rs".into(),
+                    old_text: Some("fn a() {}\n".into()),
+                    new_text: "fn a() { println!(\"hi\"); }\n".into(),
+                },
+                ToolContent::Diff {
+                    path: "src/new.rs".into(),
+                    old_text: None,
+                    new_text: "pub fn fresh() {}\n".into(),
+                },
+                ToolContent::Terminal("term-7".into()),
+            ]),
+            raw_input: None,
+            raw_output: Some("{\n  \"exitCode\": 2,\n  \"stderr\": \"boom\"\n}".into()),
+            exit_code: Some(2),
+        }))
+    );
+
+    // Unknown update kinds, unknown tool kinds/statuses, and unknown content blocks are safe.
+    assert_eq!(
+        session::update_event(&json!({ "sessionUpdate": "current_mode_update", "modeId": "code" })),
+        None
+    );
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-3",
+            "kind": "custom_kind",
+            "status": "awaiting_remote",
+            "content": [{ "type": "image", "mimeType": "image/png" }]
+        })),
+        Some(Event::Tool(ToolUpdate {
+            id: "call-3".into(),
+            title: None,
+            kind: Some("custom_kind".into()),
+            status: Some("awaiting_remote".into()),
+            locations: None,
+            content: None,
+            raw_input: None,
+            raw_output: None,
+            exit_code: None,
+        }))
     );
 }

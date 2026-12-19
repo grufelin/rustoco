@@ -3,7 +3,7 @@ use std::sync::mpsc::Sender;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Event;
+use super::{Event, PlanEntry, ToolContent, ToolLocation, ToolUpdate};
 
 pub(super) struct Session {
     rpc: Rpc,
@@ -415,7 +415,7 @@ struct PermissionOption {
     name: String,
 }
 
-fn update_event(update: &Value) -> Option<Event> {
+pub(super) fn update_event(update: &Value) -> Option<Event> {
     let kind = update["sessionUpdate"].as_str()?;
     match kind {
         "agent_message_chunk" => {
@@ -424,15 +424,21 @@ fn update_event(update: &Value) -> Option<Event> {
         "agent_thought_chunk" => {
             text_content(&update["content"]).map(|text| Event::Thought(text.to_owned()))
         }
-        "tool_call" | "tool_call_update" => Some(Event::Tool {
+        "plan" | "plan_update" => plan_entries(update).map(Event::Plan),
+        "tool_call" | "tool_call_update" => Some(Event::Tool(ToolUpdate {
             id: update["toolCallId"].as_str()?.to_owned(),
             title: update["title"].as_str().map(str::to_owned),
+            kind: update["kind"].as_str().map(str::to_owned),
             status: update["status"]
                 .as_str()
                 .or((kind == "tool_call").then_some("pending"))
                 .map(str::to_owned),
-            detail: tool_detail(update),
-        }),
+            locations: tool_locations(update),
+            content: tool_content(update),
+            raw_input: raw_field(update, "rawInput"),
+            raw_output: raw_field(update, "rawOutput"),
+            exit_code: tool_exit_code(update),
+        })),
         _ => None,
     }
 }
@@ -444,24 +450,102 @@ fn text_content(content: &Value) -> Option<&str> {
     None
 }
 
-fn tool_detail(update: &Value) -> Option<String> {
-    if let Some(content) = update["content"].as_array() {
-        let text: Vec<_> = content
-            .iter()
-            .filter(|entry| entry["type"] == "content")
-            .filter_map(|entry| text_content(&entry["content"]))
-            .collect();
-        if !text.is_empty() {
-            return Some(text.join("\n"));
+fn plan_entries(update: &Value) -> Option<Vec<PlanEntry>> {
+    let entries = update["entries"].as_array()?;
+    let decoded = entries
+        .iter()
+        .filter_map(|entry| {
+            let content = entry["content"].as_str()?.to_owned();
+            let status = entry["status"].as_str().unwrap_or("pending").to_owned();
+            let priority = entry["priority"].as_str().map(str::to_owned);
+            Some(PlanEntry {
+                content,
+                status,
+                priority,
+            })
+        })
+        .collect();
+    Some(decoded)
+}
+
+fn tool_locations(update: &Value) -> Option<Vec<ToolLocation>> {
+    let items = update.get("locations")?.as_array()?;
+    let decoded: Vec<ToolLocation> = items
+        .iter()
+        .filter_map(|entry| {
+            let path = entry["path"].as_str()?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let line = entry["line"].as_u64().and_then(|n| u32::try_from(n).ok());
+            Some(ToolLocation {
+                path: path.to_owned(),
+                line,
+            })
+        })
+        .collect();
+    if !items.is_empty() && decoded.is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn tool_content(update: &Value) -> Option<Vec<ToolContent>> {
+    let items = update.get("content")?.as_array()?;
+    let mut decoded = Vec::new();
+    for entry in items {
+        match entry["type"].as_str() {
+            Some("content") => {
+                if let Some(text) = text_content(&entry["content"]) {
+                    decoded.push(ToolContent::Text(text.to_owned()));
+                }
+            }
+            Some("text") => {
+                if let Some(text) = entry["text"].as_str() {
+                    decoded.push(ToolContent::Text(text.to_owned()));
+                }
+            }
+            Some("diff") => {
+                if let (Some(path), Some(new_text)) =
+                    (entry["path"].as_str(), entry["newText"].as_str())
+                {
+                    let old_text = entry["oldText"].as_str().map(str::to_owned);
+                    decoded.push(ToolContent::Diff {
+                        path: path.to_owned(),
+                        old_text,
+                        new_text: new_text.to_owned(),
+                    });
+                }
+            }
+            Some("terminal") => {
+                if let Some(id) = entry["terminalId"].as_str() {
+                    decoded.push(ToolContent::Terminal(id.to_owned()));
+                }
+            }
+            _ => {}
         }
     }
-    ["rawOutput", "rawInput"]
-        .into_iter()
-        .map(|field| &update[field])
-        .find(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned)
-        })
+    if !items.is_empty() && decoded.is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn raw_field(update: &Value, field: &str) -> Option<String> {
+    let value = update.get(field)?;
+    if value.is_null() {
+        return None;
+    }
+    Some(match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    })
+}
+
+fn tool_exit_code(update: &Value) -> Option<i64> {
+    update
+        .get("rawOutput")
+        .and_then(|raw| raw.get("exitCode").or_else(|| raw.get("exit_code")))
+        .or_else(|| update.get("exitCode").or_else(|| update.get("exit_code")))
+        .and_then(Value::as_i64)
 }

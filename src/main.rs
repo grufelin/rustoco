@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+mod icons;
 mod live;
 mod platform;
 mod rendering;

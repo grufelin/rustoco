@@ -1,10 +1,29 @@
 use super::{Phase, Session, TextEdit};
-use crate::storage::Message;
+use crate::{
+    icons,
+    storage::{Message, PlanEntry, ToolContent, ToolLocation},
+};
+use rune::Icon;
 use runestone::{
     log::Log,
-    transcript::{Body, Disclosure, Row, Status, Transcript},
+    transcript::{Body, Disclosure, Row, Status, Task, Transcript},
 };
-use std::{collections::HashSet, rc::Rc};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+const ROW_GROUP: u64 = 0;
+const ROW_ITEM: u64 = 1;
+const ROW_DETAIL: u64 = 2;
+
+const MAX_LCS_CELLS: usize = 200_000;
+const DIFF_CONTEXT_LINES: usize = 3;
+
+fn row_id(index: usize, tag: u64) -> u64 {
+    (index as u64) * 4 + tag
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionStatus {
@@ -25,7 +44,8 @@ pub(super) struct Conversation {
     pub transcript: Rc<Transcript>,
     pub rows: Vec<Row>,
     pub unread: bool,
-    open: HashSet<u64>,
+    expanded: HashMap<u64, bool>,
+    logs: HashMap<u64, (String, Rc<Log>)>,
 }
 
 impl Conversation {
@@ -37,7 +57,8 @@ impl Conversation {
             transcript: Transcript::new(id as u64 + 1),
             rows: vec![],
             unread: false,
-            open: HashSet::new(),
+            expanded: HashMap::new(),
+            logs: HashMap::new(),
         };
         result.project();
         result
@@ -101,105 +122,1162 @@ impl Conversation {
     }
 
     pub fn toggle(&mut self, id: u64, open: bool) {
-        if open {
-            self.open.insert(id);
-        } else {
-            self.open.remove(&id);
-        }
+        self.expanded.insert(id, open);
         self.project();
     }
 
+    fn is_open(&self, id: u64) -> bool {
+        self.expanded.get(&id).copied().unwrap_or(false)
+    }
+
+    fn cached_log(&mut self, id: u64, text: String) -> Rc<Log> {
+        if let Some((cached, log)) = self.logs.get(&id)
+            && *cached == text
+        {
+            return log.clone();
+        }
+        let log = Rc::new(Log::new(text.clone()));
+        self.logs.insert(id, (text, log.clone()));
+        log
+    }
+
     pub fn project(&mut self) {
-        let messages = &self.session.history.messages;
+        let is_running = matches!(self.session.phase, Phase::Running | Phase::Stopping);
+        let len = self.session.history.messages.len();
         self.rows.clear();
+
         let mut i = 0;
-        while i < messages.len() {
-            let id = (i as u64) * 2;
-            let body = match &messages[i] {
-                Message::User(t) => Body::User(t.clone()),
-                Message::Assistant(t) => Body::Assistant(t.clone()),
-                Message::Thought(t) => Body::Reasoning(t.clone()),
-                Message::Notice(t) => Body::Attention {
-                    title: "Turn ended".into(),
-                    text: t.clone(),
-                    status: Status::Paused,
-                },
-                Message::Tool { .. } => {
-                    let count = messages[i..]
-                        .iter()
-                        .take_while(|m| matches!(m, Message::Tool { .. }))
-                        .count();
-                    let grouped = count > 1;
-                    if grouped {
-                        let expanded = self.open.contains(&id);
-                        let state = messages[i..i + count]
+        while i < len {
+            let is_work = matches!(
+                self.session.history.messages[i],
+                Message::Tool { .. } | Message::Thought(_)
+            );
+            if is_work {
+                let start = i;
+                while i < len
+                    && matches!(
+                        self.session.history.messages[i],
+                        Message::Tool { .. } | Message::Thought(_)
+                    )
+                {
+                    i += 1;
+                }
+                let end = i;
+                let closed = end < len || !is_running;
+                self.project_work_stretch(start, end, closed, is_running);
+                continue;
+            }
+
+            let id = row_id(i, ROW_ITEM);
+            match &self.session.history.messages[i] {
+                Message::User(text) => {
+                    self.rows.push(Row::new(id, Body::User(text.clone())));
+                }
+                Message::Assistant(text) => {
+                    self.rows.push(Row::new(id, Body::Assistant(text.clone())));
+                }
+                Message::Plan { entries } => {
+                    let expanded = self.is_open(id);
+                    let title = tasks_title(entries);
+                    let status = plan_status(entries);
+                    let tasks: Vec<Task> = if expanded {
+                        entries
                             .iter()
-                            .map(tool_status)
-                            .max_by_key(|s| match s {
-                                Status::Failed => 3,
-                                Status::Running => 2,
-                                Status::Pending => 1,
-                                _ => 0,
+                            .map(|entry| Task {
+                                text: entry.content.clone(),
+                                status: parse_status(&entry.status),
                             })
-                            .unwrap();
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.rows.push(Row::new(
+                        id,
+                        Body::Disclosure(Disclosure {
+                            title,
+                            icon: Some(&icons::TASKS),
+                            status,
+                            expanded,
+                            log: None,
+                        }),
+                    ));
+                    if expanded {
+                        self.rows.push(Row {
+                            id: row_id(i, ROW_DETAIL),
+                            depth: 1,
+                            body: Body::Tasks(tasks),
+                        });
+                    }
+                }
+                Message::Notice(text) => {
+                    let status = if text == "cancelled" {
+                        Status::Cancelled
+                    } else {
+                        Status::Paused
+                    };
+                    let title = if text == "cancelled" {
+                        "Turn cancelled".into()
+                    } else {
+                        "Turn ended".into()
+                    };
+                    self.rows.push(Row::new(
+                        id,
+                        Body::Attention {
+                            title,
+                            text: text.clone(),
+                            status,
+                        },
+                    ));
+                }
+                Message::TurnEnd {
+                    stop_reason,
+                    duration_ms,
+                } => {
+                    if stop_reason != "end_turn" {
+                        let status = if stop_reason == "cancelled" {
+                            Status::Cancelled
+                        } else {
+                            Status::Paused
+                        };
+                        let title = if stop_reason == "cancelled" {
+                            "Turn cancelled".into()
+                        } else {
+                            "Turn ended".into()
+                        };
+                        let text = match duration_ms.and_then(format_duration_ms) {
+                            Some(dur) => format!("{stop_reason} · {dur}"),
+                            None => stop_reason.clone(),
+                        };
                         self.rows.push(Row::new(
                             id,
-                            Body::Disclosure(Disclosure {
-                                title: format!("{count} tool calls"),
-                                status: state,
-                                expanded,
-                                icon: None,
-                                log: None,
-                            }),
+                            Body::Attention {
+                                title,
+                                text,
+                                status,
+                            },
                         ));
-                        if !expanded {
-                            i += count;
-                            continue;
-                        }
                     }
-                    for message in &messages[i..i + count] {
-                        let Message::Tool { title, detail, .. } = message else {
-                            unreachable!()
-                        };
-                        let id = (i as u64) * 2 + 1;
-                        let expanded = self.open.contains(&id);
-                        self.rows.push(Row {
-                            id,
-                            depth: grouped as u8,
-                            body: Body::Disclosure(Disclosure {
-                                title: title.clone(),
-                                status: tool_status(message),
-                                expanded,
-                                icon: None,
-                                log: expanded.then(|| {
-                                    Rc::new(Log::new(if detail.is_empty() {
-                                        "No output yet".into()
-                                    } else {
-                                        detail.clone()
-                                    }))
-                                }),
-                            }),
-                        });
-                        i += 1;
-                    }
-                    continue;
                 }
-            };
-            self.rows.push(Row::new(id, body));
+                Message::Tool { .. } | Message::Thought(_) => unreachable!(),
+            }
             i += 1;
         }
     }
+
+    fn project_work_stretch(&mut self, start: usize, end: usize, closed: bool, is_running: bool) {
+        let count = end - start;
+        let grouped = count > 1;
+        if grouped {
+            let group_id = row_id(start, ROW_GROUP);
+            let any_child_opened = (start..end).any(|idx| self.is_open(row_id(idx, ROW_ITEM)));
+            let any_tool_failed =
+                (start..end).any(|idx| is_failed_message(&self.session.history.messages[idx]));
+            let expanded = self
+                .expanded
+                .get(&group_id)
+                .copied()
+                .unwrap_or(any_child_opened || any_tool_failed);
+            let (title, icon) = self.work_group_summary(start, end, closed, is_running);
+            let status = self.work_group_status(start, end, is_running);
+            self.rows.push(Row::new(
+                group_id,
+                Body::Disclosure(Disclosure {
+                    title,
+                    icon: Some(icon),
+                    status,
+                    expanded,
+                    log: None,
+                }),
+            ));
+            if !expanded {
+                return;
+            }
+        }
+
+        let depth = u8::from(grouped);
+        for idx in start..end {
+            self.push_work_item(idx, depth, is_running);
+        }
+    }
+
+    fn push_work_item(&mut self, idx: usize, depth: u8, is_running: bool) {
+        let id = row_id(idx, ROW_ITEM);
+        let expanded = self.is_open(id);
+        let total = self.session.history.messages.len();
+        match &self.session.history.messages[idx] {
+            Message::Thought(text) => {
+                let active = is_running && idx + 1 == total;
+                let title = reasoning_title(text, active);
+                let status = if active {
+                    Status::Running
+                } else {
+                    Status::Completed
+                };
+                let body_text = text.clone();
+                self.rows.push(Row {
+                    id,
+                    depth,
+                    body: Body::Disclosure(Disclosure {
+                        title,
+                        icon: Some(&icons::REASONING),
+                        status,
+                        expanded,
+                        log: None,
+                    }),
+                });
+                if expanded {
+                    self.rows.push(Row {
+                        id: row_id(idx, ROW_DETAIL),
+                        depth: depth.saturating_add(1),
+                        body: Body::Reasoning(if body_text.is_empty() {
+                            "No reasoning text".into()
+                        } else {
+                            body_text
+                        }),
+                    });
+                }
+            }
+            Message::Tool {
+                title,
+                kind,
+                status,
+                detail,
+                locations,
+                content,
+                raw_input,
+                raw_output,
+                exit_code,
+                ..
+            } => {
+                let status = tool_status(status, *exit_code);
+                let icon = icons::for_tool_kind(kind.as_deref());
+                let display_title =
+                    tool_row_title(title, kind.as_deref(), locations, raw_input.as_deref());
+                let detail_text = expanded.then(|| {
+                    format_tool_detail(
+                        status,
+                        kind.as_deref(),
+                        detail,
+                        locations,
+                        content,
+                        raw_input.as_deref(),
+                        raw_output.as_deref(),
+                        *exit_code,
+                    )
+                });
+                let log = detail_text.map(|text| self.cached_log(id, text));
+                self.rows.push(Row {
+                    id,
+                    depth,
+                    body: Body::Disclosure(Disclosure {
+                        title: display_title,
+                        icon: Some(icon),
+                        status,
+                        expanded,
+                        log,
+                    }),
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn work_group_status(&self, start: usize, end: usize, is_running: bool) -> Status {
+        let total = self.session.history.messages.len();
+        let mut best = Status::Completed;
+        let rank = |status: Status| match status {
+            Status::Failed => 6,
+            Status::Running => 5,
+            Status::Pending => 4,
+            Status::Paused => 3,
+            Status::Cancelled => 2,
+            Status::Unknown => 1,
+            Status::Completed => 0,
+        };
+        for idx in start..end {
+            let status = match &self.session.history.messages[idx] {
+                Message::Tool {
+                    status, exit_code, ..
+                } => tool_status(status, *exit_code),
+                Message::Thought(_) => {
+                    if is_running && idx + 1 == total {
+                        Status::Running
+                    } else {
+                        Status::Completed
+                    }
+                }
+                _ => Status::Completed,
+            };
+            if rank(status) > rank(best) {
+                best = status;
+            }
+        }
+        best
+    }
+
+    fn work_group_summary(
+        &self,
+        start: usize,
+        end: usize,
+        closed: bool,
+        is_running: bool,
+    ) -> (String, &'static Icon) {
+        let messages = &self.session.history.messages;
+        let total = messages.len();
+
+        if !closed {
+            let is_active_idx = |idx: usize| match &messages[idx] {
+                Message::Tool {
+                    status, exit_code, ..
+                } => matches!(
+                    tool_status(status, *exit_code),
+                    Status::Running | Status::Pending
+                ),
+                Message::Thought(_) => is_running && idx + 1 == total,
+                _ => false,
+            };
+            let current_idx = (start..end)
+                .filter(|&idx| is_active_idx(idx))
+                .max_by_key(|&idx| (self.session.message_seq(idx), idx))
+                .or_else(|| (start..end).max_by_key(|&idx| (self.session.message_seq(idx), idx)))
+                .unwrap_or(end - 1);
+            return live_member_summary(&messages[current_idx], is_active_idx(current_idx));
+        }
+
+        let mut commands = 0usize;
+        let mut edit_paths: HashSet<&str> = HashSet::new();
+        let mut unspecified_edits = 0usize;
+        let mut read_paths: HashSet<&str> = HashSet::new();
+        let mut unspecified_reads = 0usize;
+        let mut searches = 0usize;
+        let mut fetches = 0usize;
+        let mut other_tools = 0usize;
+        let mut thoughts = 0usize;
+
+        for message in &messages[start..end] {
+            match message {
+                Message::Thought(_) => thoughts += 1,
+                Message::Tool {
+                    kind,
+                    locations,
+                    content,
+                    ..
+                } => match kind.as_deref() {
+                    Some("execute") => commands += 1,
+                    Some("edit" | "move" | "delete") => {
+                        let mut found_path = false;
+                        for loc in locations {
+                            edit_paths.insert(loc.path.as_str());
+                            found_path = true;
+                        }
+                        for item in content {
+                            if let ToolContent::Diff { path, .. } = item {
+                                edit_paths.insert(path.as_str());
+                                found_path = true;
+                            }
+                        }
+                        if !found_path {
+                            unspecified_edits += 1;
+                        }
+                    }
+                    Some("read") => {
+                        if locations.is_empty() {
+                            unspecified_reads += 1;
+                        } else {
+                            for loc in locations {
+                                read_paths.insert(loc.path.as_str());
+                            }
+                        }
+                    }
+                    Some("search") => searches += 1,
+                    Some("fetch") => fetches += 1,
+                    _ => other_tools += 1,
+                },
+                _ => {}
+            }
+        }
+
+        let edited_files = edit_paths.len() + unspecified_edits;
+        let read_files = read_paths.len() + unspecified_reads;
+
+        let mut parts = Vec::new();
+        if commands > 0 {
+            parts.push(format!(
+                "Ran {commands} {}",
+                if commands == 1 { "command" } else { "commands" }
+            ));
+        }
+        if edited_files > 0 {
+            let verb = if parts.is_empty() { "Edited" } else { "edited" };
+            parts.push(format!(
+                "{verb} {edited_files} {}",
+                if edited_files == 1 { "file" } else { "files" }
+            ));
+        }
+        if read_files > 0 {
+            let verb = if parts.is_empty() { "Read" } else { "read" };
+            parts.push(format!(
+                "{verb} {read_files} {}",
+                if read_files == 1 { "file" } else { "files" }
+            ));
+        }
+        if searches > 0 {
+            parts.push(format!(
+                "{searches} {}",
+                if searches == 1 { "search" } else { "searches" }
+            ));
+        }
+        if fetches > 0 {
+            let verb = if parts.is_empty() {
+                "Fetched"
+            } else {
+                "fetched"
+            };
+            parts.push(format!(
+                "{verb} {fetches} {}",
+                if fetches == 1 {
+                    "resource"
+                } else {
+                    "resources"
+                }
+            ));
+        }
+        if other_tools > 0 {
+            parts.push(format!(
+                "{other_tools} {}",
+                if other_tools == 1 {
+                    "tool call"
+                } else {
+                    "tool calls"
+                }
+            ));
+        }
+
+        let title = if !parts.is_empty() {
+            join_clauses(&parts)
+        } else if thoughts > 0 {
+            format!(
+                "{thoughts} {}",
+                if thoughts == 1 {
+                    "reasoning step"
+                } else {
+                    "reasoning steps"
+                }
+            )
+        } else {
+            "Work finished".into()
+        };
+
+        (title, &icons::LAYERS)
+    }
 }
 
-fn tool_status(m: &Message) -> Status {
-    let Message::Tool { status, .. } = m else {
-        unreachable!()
-    };
-    match status.as_str() {
+fn join_clauses(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
+fn live_member_summary(message: &Message, active: bool) -> (String, &'static Icon) {
+    match message {
+        Message::Thought(text) => (reasoning_title(text, active), &icons::REASONING),
+        Message::Tool {
+            title,
+            kind,
+            locations,
+            content,
+            raw_input,
+            ..
+        } => {
+            let icon = icons::for_tool_kind(kind.as_deref());
+            let summary = match kind.as_deref() {
+                Some("execute") => {
+                    let cmd = extract_command(raw_input.as_deref());
+                    let cmd = cmd.as_deref().unwrap_or(title.as_str());
+                    let exe = lexical_command_executable(cmd);
+                    if active {
+                        format!("Running {exe}")
+                    } else {
+                        format!("Ran {exe}")
+                    }
+                }
+                Some("edit" | "move" | "delete") => {
+                    let mut paths: HashSet<&str> =
+                        locations.iter().map(|l| l.path.as_str()).collect();
+                    for item in content {
+                        if let ToolContent::Diff { path, .. } = item {
+                            paths.insert(path.as_str());
+                        }
+                    }
+                    let count = paths.len().max(1);
+                    let verb = if active { "Editing" } else { "Edited" };
+                    format!(
+                        "{verb} {count} {}",
+                        if count == 1 { "file" } else { "files" }
+                    )
+                }
+                Some("read") => {
+                    let target = locations
+                        .first()
+                        .map(|l| basename(&l.path))
+                        .unwrap_or(title.as_str());
+                    let target = single_line(target);
+                    if active {
+                        format!("Reading {target}")
+                    } else {
+                        format!("Read {target}")
+                    }
+                }
+                Some("search") => {
+                    let cleaned = single_line(title);
+                    if !cleaned.is_empty() && cleaned != "Search" {
+                        cleaned
+                    } else if active {
+                        "Searching…".into()
+                    } else {
+                        "Search finished".into()
+                    }
+                }
+                Some("fetch") => {
+                    let cleaned = single_line(title);
+                    if !cleaned.is_empty() && cleaned != "Fetch" {
+                        cleaned
+                    } else if active {
+                        "Fetching…".into()
+                    } else {
+                        "Fetch finished".into()
+                    }
+                }
+                _ => {
+                    let cleaned = single_line(title);
+                    if !cleaned.is_empty() {
+                        cleaned
+                    } else if active {
+                        "Working…".into()
+                    } else {
+                        "Work finished".into()
+                    }
+                }
+            };
+            (summary, icon)
+        }
+        _ => ("Working…".into(), &icons::LAYERS),
+    }
+}
+
+fn is_failed_message(message: &Message) -> bool {
+    match message {
+        Message::Tool {
+            status, exit_code, ..
+        } => tool_status(status, *exit_code) == Status::Failed,
+        _ => false,
+    }
+}
+
+fn parse_status(raw: &str) -> Status {
+    match raw {
         "completed" => Status::Completed,
-        "failed" => Status::Failed,
-        "in_progress" => Status::Running,
-        "pending" => Status::Pending,
+        "failed" | "error" => Status::Failed,
+        "in_progress" | "inProgress" | "running" => Status::Running,
+        "pending" | "ready" => Status::Pending,
+        "paused" => Status::Paused,
+        "cancelled" | "canceled" | "interrupted" => Status::Cancelled,
         _ => Status::Unknown,
     }
+}
+
+fn tool_status(status: &str, exit_code: Option<i64>) -> Status {
+    let parsed = parse_status(status);
+    if exit_code.is_some_and(|code| code != 0) && parsed == Status::Completed {
+        Status::Failed
+    } else {
+        parsed
+    }
+}
+
+fn plan_status(entries: &[PlanEntry]) -> Status {
+    if entries
+        .iter()
+        .any(|e| parse_status(&e.status) == Status::Failed)
+    {
+        Status::Failed
+    } else if entries
+        .iter()
+        .any(|e| parse_status(&e.status) == Status::Running)
+    {
+        Status::Running
+    } else if entries
+        .iter()
+        .any(|e| parse_status(&e.status) == Status::Pending)
+    {
+        Status::Pending
+    } else if entries.is_empty() {
+        Status::Completed
+    } else if entries
+        .iter()
+        .any(|e| parse_status(&e.status) == Status::Cancelled)
+    {
+        Status::Cancelled
+    } else if entries
+        .iter()
+        .any(|e| parse_status(&e.status) == Status::Unknown)
+    {
+        Status::Unknown
+    } else {
+        Status::Completed
+    }
+}
+
+fn tasks_title(entries: &[PlanEntry]) -> String {
+    let done = entries
+        .iter()
+        .filter(|e| parse_status(&e.status) == Status::Completed)
+        .count();
+    let current = entries
+        .iter()
+        .find(|e| parse_status(&e.status) == Status::Running)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| parse_status(&e.status) == Status::Pending)
+        })
+        .map(|e| single_line(&e.content))
+        .filter(|s| !s.is_empty());
+
+    match current {
+        Some(active) => format!("Tasks {done}/{} · {active}", entries.len()),
+        None => format!("Tasks {done}/{}", entries.len()),
+    }
+}
+
+fn reasoning_title(text: &str, active: bool) -> String {
+    let trimmed = text.trim();
+    let first_line = trimmed.split('\n').next().unwrap_or("").trim();
+    if first_line.starts_with("**")
+        && first_line.ends_with("**")
+        && first_line.len() > 4
+        && let Some(title) = short_reasoning_heading(first_line)
+    {
+        return title;
+    }
+    let hashes = first_line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &first_line[hashes..];
+        if rest.starts_with(char::is_whitespace)
+            && let Some(title) = short_reasoning_heading(rest)
+        {
+            return title;
+        }
+    }
+    if active {
+        "Thinking…".into()
+    } else {
+        "Reasoning".into()
+    }
+}
+
+fn short_reasoning_heading(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.starts_with("**") && s.ends_with("**") && s.len() > 4 {
+        s = s[2..s.len() - 2].trim();
+    }
+    if s.is_empty() || s.chars().count() > 110 || s.contains('\n') {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "reasoning" | "thought" | "thinking" | "thinking..." | "thinking…"
+    ) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn tool_row_title(
+    title: &str,
+    kind: Option<&str>,
+    locations: &[ToolLocation],
+    raw_input: Option<&str>,
+) -> String {
+    let cleaned = single_line(title);
+    if !cleaned.is_empty() && cleaned != "Tool" && cleaned != "Command" {
+        return cleaned;
+    }
+    if kind == Some("execute")
+        && let Some(cmd) = extract_command(raw_input)
+    {
+        let cmd = single_line(&cmd);
+        if !cmd.is_empty() {
+            return cmd;
+        }
+    }
+    if !locations.is_empty() {
+        let paths: Vec<String> = locations.iter().map(format_location).collect();
+        return paths.join(", ");
+    }
+    if !cleaned.is_empty() {
+        cleaned
+    } else {
+        "Tool".into()
+    }
+}
+
+fn format_location(loc: &ToolLocation) -> String {
+    match loc.line {
+        Some(line) => format!("{}:{line}", loc.path),
+        None => loc.path.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_tool_detail(
+    status: Status,
+    kind: Option<&str>,
+    legacy_detail: &str,
+    locations: &[ToolLocation],
+    content: &[ToolContent],
+    raw_input: Option<&str>,
+    raw_output: Option<&str>,
+    exit_code: Option<i64>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if !locations.is_empty() {
+        let lines: Vec<String> = locations.iter().map(format_location).collect();
+        sections.push(format!("LOCATIONS\n{}", lines.join("\n")));
+    }
+
+    if let Some(input) = raw_input
+        && !input.trim().is_empty()
+    {
+        let single_cmd = (kind == Some("execute"))
+            .then(|| extract_single_command_input(input))
+            .flatten();
+        let display_input = single_cmd.as_deref().unwrap_or(input);
+        sections.push(format!("INPUT\n{display_input}"));
+    }
+
+    let mut text_blocks = Vec::new();
+    let mut diff_blocks = Vec::new();
+    let mut terminal_blocks = Vec::new();
+    for item in content {
+        match item {
+            ToolContent::Text { text } => {
+                if !text.is_empty() {
+                    text_blocks.push(text.as_str());
+                }
+            }
+            ToolContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => {
+                diff_blocks.push(format_unified_diff(path, old_text.as_deref(), new_text));
+            }
+            ToolContent::Terminal { id } => {
+                terminal_blocks.push(format!("Terminal: {id}"));
+            }
+        }
+    }
+
+    if !diff_blocks.is_empty() {
+        sections.push(format!("DIFF\n{}", diff_blocks.join("\n\n")));
+    }
+
+    if !text_blocks.is_empty() {
+        sections.push(format!("OUTPUT\n{}", text_blocks.join("\n")));
+    } else if let Some(output) = raw_output
+        && !output.trim().is_empty()
+    {
+        sections.push(format!("OUTPUT\n{output}"));
+    }
+
+    if !terminal_blocks.is_empty() {
+        sections.push(terminal_blocks.join("\n"));
+    }
+
+    if let Some(code) = exit_code
+        && code != 0
+    {
+        sections.push(format!("EXIT CODE\n{code}"));
+    }
+
+    if sections.is_empty() {
+        if !legacy_detail.is_empty() {
+            return legacy_detail.to_owned();
+        }
+        return match status {
+            Status::Running | Status::Pending => "Waiting for output…".into(),
+            _ => "No output".into(),
+        };
+    }
+
+    sections.join("\n\n")
+}
+
+pub(super) fn format_unified_diff(path: &str, old_text: Option<&str>, new_text: &str) -> String {
+    let old_header = match old_text {
+        Some(_) => format!("--- a/{path}"),
+        None => "--- /dev/null".into(),
+    };
+    let new_header = format!("+++ b/{path}");
+    let new_lines = split_lines(new_text);
+
+    let Some(old_str) = old_text else {
+        if new_lines.is_empty() {
+            return format!("{old_header}\n{new_header}\n@@ -0,0 +0,0 @@");
+        }
+        let mut out = format!(
+            "{old_header}\n{new_header}\n@@ -0,0 +1,{} @@",
+            new_lines.len()
+        );
+        for line in new_lines {
+            out.push_str("\n+");
+            out.push_str(line);
+        }
+        return out;
+    };
+
+    let old_lines = split_lines(old_str);
+    if old_lines == new_lines {
+        return format!("{old_header}\n{new_header}\n(no changes)");
+    }
+
+    // Trim shared prefix and suffix so typical edits stay tiny before LCS.
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (old_lines.len() - prefix).min(new_lines.len() - prefix);
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
+    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
+
+    #[derive(Clone, Copy)]
+    enum DiffOp<'a> {
+        Equal(&'a str),
+        Delete(&'a str),
+        Insert(&'a str),
+    }
+
+    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for line in &old_lines[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    if mid_old.len().saturating_mul(mid_new.len()) <= MAX_LCS_CELLS {
+        let rows = mid_old.len() + 1;
+        let cols = mid_new.len() + 1;
+        let mut dp = vec![0u32; rows * cols];
+        for i in (0..mid_old.len()).rev() {
+            for j in (0..mid_new.len()).rev() {
+                dp[i * cols + j] = if mid_old[i] == mid_new[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < mid_old.len() && j < mid_new.len() {
+            if mid_old[i] == mid_new[j] {
+                ops.push(DiffOp::Equal(mid_old[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(mid_old[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(mid_new[j]));
+                j += 1;
+            }
+        }
+        while i < mid_old.len() {
+            ops.push(DiffOp::Delete(mid_old[i]));
+            i += 1;
+        }
+        while j < mid_new.len() {
+            ops.push(DiffOp::Insert(mid_new[j]));
+            j += 1;
+        }
+    } else {
+        for line in mid_old {
+            ops.push(DiffOp::Delete(line));
+        }
+        for line in mid_new {
+            ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    for line in &old_lines[old_lines.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    // Group changed ops into unified hunks with context lines.
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Equal(_))).then_some(idx))
+        .collect();
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(DIFF_CONTEXT_LINES);
+        let end = (idx + DIFF_CONTEXT_LINES + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((start, end));
+        }
+    }
+
+    let mut out = format!("{old_header}\n{new_header}");
+    for (start, end) in ranges {
+        let old_before = ops[..start]
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Delete(_)))
+            .count();
+        let new_before = ops[..start]
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Insert(_)))
+            .count();
+        let old_count = ops[start..end]
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Delete(_)))
+            .count();
+        let new_count = ops[start..end]
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Insert(_)))
+            .count();
+        let old_start = if old_count == 0 {
+            old_before
+        } else {
+            old_before + 1
+        };
+        let new_start = if new_count == 0 {
+            new_before
+        } else {
+            new_before + 1
+        };
+        out.push_str(&format!(
+            "\n@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        ));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Equal(line) => {
+                    out.push_str("\n ");
+                    out.push_str(line);
+                }
+                DiffOp::Delete(line) => {
+                    out.push_str("\n-");
+                    out.push_str(line);
+                }
+                DiffOp::Insert(line) => {
+                    out.push_str("\n+");
+                    out.push_str(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.lines().collect()
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_duration_ms(ms: u64) -> Option<String> {
+    let total = (ms + 500) / 1000;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        if minutes > 0 {
+            Some(format!("{hours}h {minutes}m"))
+        } else {
+            Some(format!("{hours}h"))
+        }
+    } else if minutes > 0 {
+        if secs > 0 {
+            Some(format!("{minutes}m {secs}s"))
+        } else {
+            Some(format!("{minutes}m"))
+        }
+    } else {
+        Some(format!("{secs}s"))
+    }
+}
+
+fn command_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_command(raw_input: Option<&str>) -> Option<String> {
+    let raw = raw_input?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with('{') {
+        return Some(raw.to_owned());
+    }
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get("command")
+        .or_else(|| obj.get("cmd"))
+        .and_then(command_from_value)
+}
+
+fn extract_single_command_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return Some(trimmed.to_owned());
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    obj.get("command")
+        .or_else(|| obj.get("cmd"))
+        .and_then(command_from_value)
+}
+
+fn lexical_command_executable(command: &str) -> String {
+    let mut current = command.to_owned();
+    let mut fallback = "command".to_owned();
+
+    for _ in 0..5 {
+        let words = split_shell_words(&current);
+        let mut idx = 0;
+        while idx < words.len() && is_env_assignment(&words[idx]) {
+            idx += 1;
+        }
+        if idx >= words.len() {
+            return fallback;
+        }
+        let mut name = basename(&words[idx]);
+        if name == "env" {
+            idx += 1;
+            while idx < words.len() && (words[idx] == "--" || is_env_assignment(&words[idx])) {
+                idx += 1;
+            }
+            if idx >= words.len() {
+                return fallback;
+            }
+            name = basename(&words[idx]);
+        }
+        if matches!(name, "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish") {
+            fallback = name.to_owned();
+            let mut unwrapped = false;
+            let mut j = idx + 1;
+            while j + 1 < words.len() {
+                let w = &words[j];
+                if w == "--command"
+                    || (w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+                {
+                    current = words[j + 1].clone();
+                    unwrapped = true;
+                    break;
+                }
+                j += 1;
+            }
+            if unwrapped {
+                continue;
+            }
+        }
+        if matches!(
+            name,
+            "for" | "if" | "while" | "until" | "case" | "function" | "{" | "("
+        ) || name.is_empty()
+        {
+            return fallback;
+        }
+        return name.to_owned();
+    }
+    fallback
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }

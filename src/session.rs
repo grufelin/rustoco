@@ -1,9 +1,13 @@
 //! Live state is scoped to one agent process. Restoring a file never starts it.
-use crate::acp::{Client, Event};
-use crate::storage::{Agent, History, Message, Store, derive_title, now_millis, write_json};
+use crate::acp::{self, Client, Event};
+use crate::storage::{
+    Agent, History, Message, PlanEntry, Store, ToolContent, ToolLocation, derive_title, now_millis,
+    write_json,
+};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug, PartialEq)]
 pub enum Phase {
@@ -39,6 +43,10 @@ pub struct Session {
     client: Option<Client>,
     pending_prompt: Option<String>,
     failed_prompt: Option<String>,
+    turn_started: Option<Instant>,
+    dirty: bool,
+    event_seq: u64,
+    message_seq: HashMap<usize, u64>,
 }
 
 impl Session {
@@ -60,6 +68,10 @@ impl Session {
             save_error: None,
             pending_prompt: None,
             failed_prompt: None,
+            turn_started: None,
+            dirty: false,
+            event_seq: 0,
+            message_seq: HashMap::new(),
         }
     }
 
@@ -73,6 +85,10 @@ impl Session {
             save_error: None,
             pending_prompt: None,
             failed_prompt: None,
+            turn_started: None,
+            dirty: false,
+            event_seq: 0,
+            message_seq: HashMap::new(),
         }
     }
 
@@ -223,12 +239,26 @@ impl Session {
         self.failed_prompt.take()
     }
 
+    pub fn message_seq(&self, index: usize) -> u64 {
+        self.message_seq
+            .get(&index)
+            .copied()
+            .unwrap_or(index as u64)
+    }
+
+    fn touch_message(&mut self, index: usize) {
+        self.event_seq += 1;
+        self.message_seq.insert(index, self.event_seq);
+        self.dirty = true;
+    }
+
     pub fn stop(&mut self) {
-        let should_save =
-            matches!(self.phase, Phase::Running | Phase::Stopping) && self.path.is_some();
+        let should_save = (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
+            && self.path.is_some();
         self.client = None;
         self.requests.clear();
         self.pending_prompt = None;
+        self.turn_started = None;
         if should_save {
             self.save();
         }
@@ -244,6 +274,8 @@ impl Session {
         self.requests.clear();
         self.pending_prompt = None;
         self.failed_prompt = None;
+        self.turn_started = None;
+        self.dirty = false;
         self.phase = Phase::Draft;
         if let Some(path) = self.path.take() {
             store
@@ -269,7 +301,10 @@ impl Session {
             self.history.auto_title = false;
         }
         self.phase = Phase::Running;
+        self.turn_started = Some(Instant::now());
         self.history.messages.push(Message::User(text.into()));
+        let idx = self.history.messages.len() - 1;
+        self.touch_message(idx);
         self.history.updated_at = now_millis();
         self.save();
         Ok(())
@@ -315,17 +350,24 @@ impl Session {
         let Some(path) = &self.path else {
             return;
         };
-        self.save_error = write_json(path, &self.history)
-            .err()
-            .map(|e| format!("Saving session failed: {e}"));
+        match write_json(path, &self.history) {
+            Ok(()) => {
+                self.save_error = None;
+                self.dirty = false;
+            }
+            Err(e) => {
+                self.save_error = Some(format!("Saving session failed: {e}"));
+            }
+        }
     }
 
-    fn apply(&mut self, event: Event, outcome: &mut PollOutcome) {
+    pub(crate) fn apply(&mut self, event: Event, outcome: &mut PollOutcome) {
         match event {
             Event::Ready(id) => {
                 self.history.remote = Some(id);
                 self.phase = Phase::Ready;
                 self.history.updated_at = now_millis();
+                self.dirty = true;
                 if let Some(prompt) = self.pending_prompt.take()
                     && let Err(error) = self.prompt(&prompt)
                 {
@@ -337,6 +379,7 @@ impl Session {
             Event::Failed(error) => {
                 self.requests.clear();
                 self.client = None;
+                self.turn_started = None;
                 self.failed_prompt = self.pending_prompt.take();
                 self.phase = Phase::Disconnected(error);
                 outcome.failed = true;
@@ -350,9 +393,16 @@ impl Session {
             }
             Event::Finished(reason) => {
                 self.requests.clear();
-                if reason != "end_turn" {
-                    self.history.messages.push(Message::Notice(reason));
-                }
+                let duration_ms = self
+                    .turn_started
+                    .take()
+                    .map(|start| start.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                self.history.messages.push(Message::TurnEnd {
+                    stop_reason: reason,
+                    duration_ms,
+                });
+                let idx = self.history.messages.len() - 1;
+                self.touch_message(idx);
                 self.phase = Phase::Ready;
                 self.history.updated_at = now_millis();
                 outcome.completed_turn = true;
@@ -361,63 +411,180 @@ impl Session {
             // Keep the saved transcript intact rather than duplicating those messages.
             _ if !matches!(self.phase, Phase::Running | Phase::Stopping) => {}
             Event::Text(text) => {
+                if text.is_empty() {
+                    return;
+                }
                 let messages = &mut self.history.messages;
                 match messages.last_mut() {
                     Some(Message::Assistant(s)) => s.push_str(&text),
                     _ => messages.push(Message::Assistant(text)),
                 }
+                let idx = self.history.messages.len() - 1;
+                self.touch_message(idx);
             }
             Event::Thought(text) => {
+                if text.is_empty() {
+                    return;
+                }
                 let messages = &mut self.history.messages;
                 match messages.last_mut() {
                     Some(Message::Thought(s)) => s.push_str(&text),
                     _ => messages.push(Message::Thought(text)),
                 }
+                let idx = self.history.messages.len() - 1;
+                self.touch_message(idx);
             }
-            Event::Tool {
-                id,
-                title,
-                status,
-                detail,
-            } => {
-                let messages = &mut self.history.messages;
-                let current = messages
-                    .iter_mut()
+            Event::Plan(entries) => {
+                let entries: Vec<PlanEntry> = entries
+                    .into_iter()
+                    .map(|entry| PlanEntry {
+                        content: entry.content,
+                        status: entry.status,
+                        priority: entry.priority,
+                    })
+                    .collect();
+                let existing = self
+                    .history
+                    .messages
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .take_while(|m| !matches!(m, Message::User(_)))
-                    .find(|m| matches!(m, Message::Tool { id: old, .. } if *old == id));
-                if let Some(Message::Tool {
-                    title: t,
-                    status: s,
-                    detail: d,
-                    ..
-                }) = current
-                {
-                    if let Some(title) = title {
-                        *t = title
+                    .take_while(|(_, m)| !matches!(m, Message::User(_) | Message::TurnEnd { .. }))
+                    .find_map(|(i, m)| matches!(m, Message::Plan { .. }).then_some(i));
+                if let Some(idx) = existing {
+                    if let Message::Plan { entries: old } = &mut self.history.messages[idx] {
+                        *old = entries;
                     }
-                    if let Some(status) = status {
-                        *s = status
-                    }
-                    if let Some(detail) = detail {
-                        *d = detail
-                    }
-                } else {
-                    messages.push(Message::Tool {
-                        id,
-                        title: title.unwrap_or_else(|| "Tool".into()),
-                        status: status.unwrap_or_else(|| "pending".into()),
-                        detail: detail.unwrap_or_default(),
+                    self.touch_message(idx);
+                } else if !entries.is_empty() {
+                    self.history.messages.push(Message::Plan { entries });
+                    let idx = self.history.messages.len() - 1;
+                    self.touch_message(idx);
+                }
+            }
+            Event::Tool(update) => {
+                let locations = update.locations.map(|locs| {
+                    locs.into_iter()
+                        .map(|loc| ToolLocation {
+                            path: loc.path,
+                            line: loc.line,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let content = update.content.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            acp::ToolContent::Text(text) => ToolContent::Text { text },
+                            acp::ToolContent::Diff {
+                                path,
+                                old_text,
+                                new_text,
+                            } => ToolContent::Diff {
+                                path,
+                                old_text,
+                                new_text,
+                            },
+                            acp::ToolContent::Terminal(id) => ToolContent::Terminal { id },
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let existing = self
+                    .history
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, m)| !matches!(m, Message::User(_) | Message::TurnEnd { .. }))
+                    .find_map(|(i, m)| {
+                        matches!(m, Message::Tool { id: old, .. } if *old == update.id).then_some(i)
                     });
+                if let Some(idx) = existing {
+                    if let Message::Tool {
+                        title,
+                        kind,
+                        status,
+                        locations: old_locations,
+                        content: old_content,
+                        raw_input,
+                        raw_output,
+                        exit_code,
+                        ..
+                    } = &mut self.history.messages[idx]
+                    {
+                        if let Some(new_title) = update.title
+                            && !new_title.is_empty()
+                        {
+                            *title = new_title;
+                        }
+                        if let Some(new_kind) = update.kind {
+                            *kind = Some(new_kind);
+                        }
+                        if let Some(new_status) = update.status {
+                            *status = new_status;
+                        }
+                        if let Some(new_locations) = locations {
+                            *old_locations = new_locations;
+                        }
+                        if let Some(new_content) = content {
+                            *old_content = new_content;
+                        }
+                        if let Some(new_input) = update.raw_input {
+                            *raw_input = Some(new_input);
+                        }
+                        if let Some(new_output) = update.raw_output {
+                            *raw_output = Some(new_output);
+                        }
+                        if let Some(new_exit) = update.exit_code {
+                            *exit_code = Some(new_exit);
+                        }
+                    }
+                    self.touch_message(idx);
+                } else {
+                    let fallback_title = default_tool_title(update.kind.as_deref());
+                    let title = update
+                        .title
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(fallback_title);
+                    self.history.messages.push(Message::Tool {
+                        id: update.id,
+                        title,
+                        kind: update.kind,
+                        status: update.status.unwrap_or_else(|| "pending".into()),
+                        detail: String::new(),
+                        locations: locations.unwrap_or_default(),
+                        content: content.unwrap_or_default(),
+                        raw_input: update.raw_input,
+                        raw_output: update.raw_output,
+                        exit_code: update.exit_code,
+                    });
+                    let idx = self.history.messages.len() - 1;
+                    self.touch_message(idx);
                 }
             }
         }
     }
 }
 
+fn default_tool_title(kind: Option<&str>) -> String {
+    match kind {
+        Some("execute") => "Command".into(),
+        Some("edit") => "Edit file".into(),
+        Some("read") => "Read file".into(),
+        Some("search") => "Search".into(),
+        Some("delete") => "Delete file".into(),
+        Some("move") => "Move file".into(),
+        Some("fetch") => "Fetch".into(),
+        Some("think") => "Think".into(),
+        _ => "Tool".into(),
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Running | Phase::Stopping) && self.path.is_some() {
+        if (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
+            && self.path.is_some()
+        {
             self.save()
         }
     }
@@ -515,4 +682,172 @@ fn draft_session_auto_titles_respects_manual_rename_and_deletes_cleanly() {
         .start_with_prompt(&store, &agent, "First prompt text", || {})
         .unwrap();
     assert_eq!(named.history.title, "My explicit name");
+}
+
+#[test]
+fn plan_replacement_partial_tool_patches_and_drop_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let agent = Agent {
+        name: "Test".into(),
+        program: "example".into(),
+        args: vec![],
+    };
+    let mut session = Session::create(&store, &agent, dir.path().into(), "Trace".into()).unwrap();
+    session.phase = Phase::Running;
+    session.turn_started = Some(Instant::now());
+    let mut out = PollOutcome::default();
+
+    // Empty chunks are ignored; non-empty chunks coalesce.
+    session.apply(Event::Thought(String::new()), &mut out);
+    session.apply(Event::Thought("Step 1. ".into()), &mut out);
+    session.apply(Event::Thought("Step 2.".into()), &mut out);
+    assert_eq!(
+        session.history.messages,
+        vec![Message::Thought("Step 1. Step 2.".into())]
+    );
+
+    // Plan appears once, then updates in place even after a tool arrives.
+    session.apply(
+        Event::Plan(vec![
+            acp::PlanEntry {
+                content: "Inspect".into(),
+                status: "in_progress".into(),
+                priority: Some("high".into()),
+            },
+            acp::PlanEntry {
+                content: "Patch".into(),
+                status: "pending".into(),
+                priority: None,
+            },
+        ]),
+        &mut out,
+    );
+    session.apply(
+        Event::Tool(acp::ToolUpdate {
+            id: "call-1".into(),
+            title: Some("Edit main".into()),
+            kind: Some("edit".into()),
+            status: Some("in_progress".into()),
+            locations: Some(vec![acp::ToolLocation {
+                path: "src/main.rs".into(),
+                line: Some(10),
+            }]),
+            content: None,
+            raw_input: Some("{\"path\":\"src/main.rs\"}".into()),
+            raw_output: None,
+            exit_code: None,
+        }),
+        &mut out,
+    );
+    // Partial patch omits title, kind, locations, raw_input -> all preserved.
+    session.apply(
+        Event::Tool(acp::ToolUpdate {
+            id: "call-1".into(),
+            title: None,
+            kind: None,
+            status: Some("completed".into()),
+            locations: None,
+            content: Some(vec![acp::ToolContent::Diff {
+                path: "src/main.rs".into(),
+                old_text: Some("a\n".into()),
+                new_text: "b\n".into(),
+            }]),
+            raw_input: None,
+            raw_output: Some("ok".into()),
+            exit_code: Some(0),
+        }),
+        &mut out,
+    );
+    // Second plan update replaces entries in place without duplicating row.
+    session.apply(
+        Event::Plan(vec![acp::PlanEntry {
+            content: "Patch".into(),
+            status: "completed".into(),
+            priority: None,
+        }]),
+        &mut out,
+    );
+    assert_eq!(session.history.messages.len(), 3);
+    assert_eq!(
+        session.history.messages[1],
+        Message::Plan {
+            entries: vec![PlanEntry {
+                content: "Patch".into(),
+                status: "completed".into(),
+                priority: None,
+            }],
+        }
+    );
+    assert_eq!(
+        session.history.messages[2],
+        Message::Tool {
+            id: "call-1".into(),
+            title: "Edit main".into(),
+            kind: Some("edit".into()),
+            status: "completed".into(),
+            detail: String::new(),
+            locations: vec![ToolLocation {
+                path: "src/main.rs".into(),
+                line: Some(10),
+            }],
+            content: vec![ToolContent::Diff {
+                path: "src/main.rs".into(),
+                old_text: Some("a\n".into()),
+                new_text: "b\n".into(),
+            }],
+            raw_input: Some("{\"path\":\"src/main.rs\"}".into()),
+            raw_output: Some("ok".into()),
+            exit_code: Some(0),
+        }
+    );
+
+    // Empty plan update clears the plan in place.
+    session.apply(Event::Plan(vec![]), &mut out);
+    assert_eq!(
+        session.history.messages[1],
+        Message::Plan { entries: vec![] }
+    );
+
+    // Turn finishes with TurnEnd metadata.
+    session.apply(Event::Finished("end_turn".into()), &mut out);
+    assert!(matches!(
+        session.history.messages.last(),
+        Some(Message::TurnEnd {
+            stop_reason,
+            duration_ms: Some(_),
+        }) if stop_reason == "end_turn"
+    ));
+
+    // Next turn creates its own separate plan without overwriting the earlier turn.
+    session.phase = Phase::Running;
+    session.history.messages.push(Message::User("Next".into()));
+    session.apply(
+        Event::Plan(vec![acp::PlanEntry {
+            content: "Turn 2 step".into(),
+            status: "pending".into(),
+            priority: None,
+        }]),
+        &mut out,
+    );
+    assert_eq!(
+        session.history.messages[1],
+        Message::Plan { entries: vec![] }
+    );
+    assert_eq!(
+        session.history.messages.last(),
+        Some(&Message::Plan {
+            entries: vec![PlanEntry {
+                content: "Turn 2 step".into(),
+                status: "pending".into(),
+                priority: None,
+            }],
+        })
+    );
+
+    // Dropping persists dirty state even without an explicit checkpoint.
+    let expected = session.history.messages.clone();
+    drop(session);
+    let restored = store.histories().unwrap().pop().unwrap().1.unwrap();
+    assert_eq!(restored.messages, expected);
 }

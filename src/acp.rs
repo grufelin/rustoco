@@ -15,17 +15,50 @@ use std::{
 use serde_json::Value;
 use session::Session;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: String,
+    pub priority: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLocation {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolContent {
+    Text(String),
+    Diff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Terminal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUpdate {
+    pub id: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub locations: Option<Vec<ToolLocation>>,
+    pub content: Option<Vec<ToolContent>>,
+    pub raw_input: Option<String>,
+    pub raw_output: Option<String>,
+    pub exit_code: Option<i64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Ready(String),
     Text(String),
     Thought(String),
-    Tool {
-        id: String,
-        title: Option<String>,
-        status: Option<String>,
-        detail: Option<String>,
-    },
+    Plan(Vec<PlanEntry>),
+    Tool(ToolUpdate),
     Permission {
         id: Value,
         title: String,
