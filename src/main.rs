@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+mod appearance;
 mod composer_suggest;
 mod icons;
 mod live;

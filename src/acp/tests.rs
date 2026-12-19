@@ -1440,3 +1440,147 @@ fn prompt_capabilities_available_commands_and_structured_prompt_over_stdio() {
     assert_eq!(blocks[2]["type"], "resource");
     assert_eq!(blocks[2]["resource"]["text"], "hello from file\n");
 }
+
+fn wait_probe(probe: &AgentProbe, wakes: &mpsc::Receiver<()>) -> Result<ProbeInfo, ProbeError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(outcome) = probe.try_recv() {
+            return outcome;
+        }
+        if wakes
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            panic!("timed out waiting for AgentProbe result");
+        }
+    }
+}
+
+#[test]
+fn probe_agent_reports_success_and_reaps_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("probe.pid");
+    let script = format!(
+        concat!(
+            "echo $$ > {};",
+            "read _;",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"MockAgent","version":"0.2"}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}},"promptCapabilities":{{"image":true}}}}}}}}';"#,
+            "sleep 30"
+        ),
+        pid_file.display()
+    );
+    let (wake, wakes) = mpsc::channel();
+    let probe = AgentProbe::start(
+        "/bin/sh".into(),
+        vec!["-c".into(), script],
+        Duration::from_secs(5),
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    let info = wait_probe(&probe, &wakes).unwrap();
+    assert_eq!(info.protocol_version, 1);
+    assert_eq!(info.agent_name.as_deref(), Some("MockAgent"));
+    assert_eq!(info.agent_version.as_deref(), Some("0.2"));
+    assert!(info.can_resume);
+    assert!(info.prompt_capabilities.image);
+    assert_eq!(
+        info.summary(),
+        "Connected (ACP v1, MockAgent 0.2, resume, images)"
+    );
+
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let proc_dir = Path::new("/proc").join(pid.trim());
+    assert!(
+        !proc_dir.exists(),
+        "probe child should be reaped before result is delivered"
+    );
+}
+
+#[test]
+fn probe_agent_reports_startup_and_stderr_failures() {
+    // 1. Missing executable reports startup error cleanly.
+    let (wake, wakes) = mpsc::channel();
+    let missing = AgentProbe::start(
+        "/definitely/missing/rustoco-agent-bin".into(),
+        vec![],
+        Duration::from_secs(2),
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    let err = wait_probe(&missing, &wakes).unwrap_err();
+    assert!(
+        err.message.contains("Failed to start"),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. Agent crashing with stderr captures stderr alongside exit status.
+    let (wake, wakes) = mpsc::channel();
+    let crash = AgentProbe::start(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "echo 'fatal: missing API key' >&2; exit 42".into(),
+        ],
+        Duration::from_secs(2),
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    let err = wait_probe(&crash, &wakes).unwrap_err();
+    assert!(
+        err.message.contains("42") || err.message.contains("exited"),
+        "unexpected message: {err:?}"
+    );
+    assert!(
+        err.stderr.contains("missing API key"),
+        "expected stderr capture, got: {:?}",
+        err.stderr
+    );
+}
+
+#[test]
+fn probe_agent_times_out_and_reaps_or_reaps_on_drop() {
+    // 1. Timeout reaps a hung process.
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("hang.pid");
+    let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+    let (wake, wakes) = mpsc::channel();
+    let probe = AgentProbe::start(
+        "/bin/sh".into(),
+        vec!["-c".into(), script],
+        Duration::from_millis(200),
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    let err = wait_probe(&probe, &wakes).unwrap_err();
+    assert!(err.message.contains("Timed out"), "got: {err:?}");
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(!Path::new("/proc").join(pid.trim()).exists());
+
+    // 2. Dropping an in-flight probe cancels and reaps immediately.
+    let drop_pid_file = dir.path().join("drop.pid");
+    let drop_script = format!("echo $$ > {}; exec sleep 30", drop_pid_file.display());
+    let probe = AgentProbe::start(
+        "/bin/sh".into(),
+        vec!["-c".into(), drop_script],
+        Duration::from_secs(10),
+        || {},
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pid = loop {
+        if let Ok(content) = std::fs::read_to_string(&drop_pid_file)
+            && !content.trim().is_empty()
+        {
+            break content.trim().to_owned();
+        }
+        assert!(Instant::now() < deadline, "probe child did not write pid");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let proc_dir = Path::new("/proc").join(&pid);
+    assert!(proc_dir.exists());
+    drop(probe);
+    assert!(!proc_dir.exists(), "dropping AgentProbe should reap child");
+}

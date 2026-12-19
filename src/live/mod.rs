@@ -6,6 +6,7 @@ use crate::{
     acp::{
         MAX_IMAGE_ATTACHMENT_BYTES, PromptPart, format_byte_size, infer_mime_type, is_image_path,
     },
+    appearance::{AppearancePreference, MAX_TEXT_SIZE, MIN_TEXT_SIZE, ThemePreference},
     composer_suggest::{
         CommandSuggestion, ComposerTrigger, TriggerKind, apply_trigger_replacement, detect_trigger,
         discover_local_skills, extract_file_mentions, merge_and_filter_commands,
@@ -17,8 +18,8 @@ use crate::{
     rendering::RenderPreference,
     session::{Phase, PromptSubmission, Session},
     storage::{
-        Agent, AttachmentKind, Project, SavedAttachment, Store, expand_user_path, next_project_id,
-        normalize_path, project_name_from_path, validate_new_project_dir,
+        Agent, AgentEntry, AttachmentKind, Project, SavedAttachment, Store, expand_user_path,
+        next_project_id, normalize_path, project_name_from_path, validate_new_project_dir,
     },
 };
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods, TextEdit, Tx, Waker};
@@ -111,15 +112,20 @@ const DIALOG_REMOVE_PROJECT: Overlay = Overlay::Dialog {
 struct App {
     shell: Shell,
     actions: Vec<Action<Self>>,
+    appearance: AppearancePreference,
     rendering: RenderPreference,
     store: Option<Store>,
+    agent_entries: Vec<AgentEntry>,
     agents: Vec<Agent>,
+    agents_load_failed: bool,
+    agents_error: Option<String>,
     projects: Vec<Project>,
     projects_load_failed: bool,
     orphans_expanded: bool,
     sessions: Vec<Conversation>,
     next_session_id: usize,
     page: Page,
+    last_session: Option<usize>,
     form: forms::Form,
     menu_target: Option<MenuTarget>,
     attach_path_input: TextEdit,
@@ -151,11 +157,14 @@ impl App {
     fn load(storage: std::io::Result<Store>, rendering: RenderPreference) -> Self {
         let mut shell = Shell::new(rune_adwaita::theme());
         shell.appearance.set_text_weight(Some(400.));
-        shell.appearance.set_base_size(Some(16.));
         shell.sidebar_ratio = 0.24;
 
         let mut error = None;
+        let mut appearance = AppearancePreference::default();
+        let mut agent_entries = vec![];
         let mut agents = vec![];
+        let mut agents_load_failed = false;
+        let mut agents_error = None;
         let mut projects = vec![];
         let mut projects_load_failed = false;
         let mut sessions = vec![];
@@ -163,9 +172,18 @@ impl App {
 
         let store = match storage {
             Ok(store) => {
-                match store.agents() {
-                    Ok(config) => agents = config,
-                    Err(e) => error = Some(format!("Cannot load agents.json: {e}")),
+                appearance = AppearancePreference::from_config_dir(&store.0);
+                match store.agent_entries() {
+                    Ok(entries) => {
+                        agents = entries.iter().map(|entry| entry.agent.clone()).collect();
+                        agent_entries = entries;
+                    }
+                    Err(e) => {
+                        let msg = format!("Cannot load agents.json: {e}");
+                        agents_load_failed = true;
+                        agents_error = Some(msg.clone());
+                        error = Some(msg);
+                    }
                 }
                 let had_projects_file = store.has_projects_file();
                 match store.projects() {
@@ -224,6 +242,15 @@ impl App {
             }
         };
 
+        let saved_appearance = appearance.saved();
+        shell
+            .appearance
+            .set_initial_scheme(saved_appearance.theme.color_scheme());
+        shell
+            .appearance
+            .set_base_size(Some(f32::from(saved_appearance.text_size)));
+        shell.appearance.reduced_motion = saved_appearance.reduced_motion;
+
         let mut app = Self {
             shell,
             actions: vec![
@@ -233,19 +260,24 @@ impl App {
                 Action::new("add-project", "Add project", "mod+o", |s: &mut Self, tx| {
                     s.open_add_project_dialog(tx)
                 }),
-                Action::new("settings", "Settings", "mod+i", |s: &mut Self, _| {
-                    s.show(Page::Settings)
+                Action::new("settings", "Settings", "mod+i", |s: &mut Self, tx| {
+                    s.toggle_settings(tx)
                 }),
             ],
+            appearance,
             rendering,
             store,
+            agent_entries,
             agents,
+            agents_load_failed,
+            agents_error,
             projects,
             projects_load_failed,
             orphans_expanded: true,
             sessions,
             next_session_id,
             page: Page::Empty,
+            last_session: None,
             form: forms::Form::new(),
             menu_target: None,
             attach_path_input: TextEdit::default(),
@@ -271,18 +303,72 @@ impl App {
 
         if let Some(first) = app.most_recent_session_id() {
             app.page = Page::Session(first);
+            app.last_session = Some(first);
         } else if let Some(project_id) = app.projects.first().map(|p| p.id.clone()) {
             let id = app.create_draft_in_project(&project_id);
             if let Some(id) = id {
                 app.page = Page::Session(id);
+                app.last_session = Some(id);
             }
         }
         app
     }
 
     fn show(&mut self, page: Page) {
+        if let Page::Session(id) = page {
+            self.last_session = Some(id);
+        }
         self.page = page;
         self.error = None;
+    }
+
+    fn toggle_settings(&mut self, tx: &mut Tx) {
+        if self.page == Page::Settings {
+            self.leave_settings(tx);
+        } else {
+            self.show(Page::Settings);
+        }
+    }
+
+    fn leave_settings(&mut self, tx: &mut Tx) {
+        let target = self
+            .last_session
+            .filter(|&id| self.find_session(id).is_some())
+            .or_else(|| self.most_recent_session_id());
+        match target {
+            Some(id) => self.select(id, tx),
+            None => self.show(Page::Empty),
+        }
+    }
+
+    fn set_agent_entries(&mut self, entries: Vec<AgentEntry>) {
+        self.agents = entries.iter().map(|entry| entry.agent.clone()).collect();
+        self.agent_entries = entries;
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference, tx: &mut Tx) {
+        self.shell.appearance.set_scheme(theme.color_scheme(), tx);
+        let mut next = self.appearance.saved();
+        next.theme = theme;
+        self.appearance.save(next);
+    }
+
+    fn set_text_size(&mut self, size: u16) {
+        let clamped = size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
+        self.shell
+            .appearance
+            .set_base_size(Some(f32::from(clamped)));
+        let mut next = self.appearance.saved();
+        next.text_size = clamped;
+        self.appearance.save(next);
+    }
+
+    fn set_reduced_motion(&mut self, reduced: bool, tx: &mut Tx) {
+        self.shell.appearance.reduced_motion = Some(reduced);
+        tx.settle();
+        let mut next = self.appearance.saved();
+        next.reduced_motion = Some(reduced);
+        self.appearance.save(next);
     }
 
     fn active_session_id(&self) -> Option<usize> {
@@ -1342,6 +1428,10 @@ impl App {
     fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
 
+        if self.poll_agent_probe() {
+            changed = true;
+        }
+
         if let Some(picker) = &self.folder_picker {
             match picker.try_recv() {
                 Ok(Ok(Some(path))) => {
@@ -1683,7 +1773,12 @@ fn spec() -> rune::AppSpec<App> {
 pub fn run() {
     let app = App::new();
     let mode = app.rendering.saved().cpu_first();
-    spec().with_init(move || app).cpu_first(mode).run();
+    let scheme = app.shell.appearance.scheme();
+    spec()
+        .with_init(move || app)
+        .cpu_first(mode)
+        .color_scheme(scheme)
+        .run();
 }
 
 #[cfg(test)]

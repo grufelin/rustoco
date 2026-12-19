@@ -40,7 +40,9 @@ impl Desktop for App {
         }
         let body = match self.page {
             Page::Session(id) => self.conversation(id, &k, style, &KitEnv::of(cx)),
-            Page::Settings => self.settings_view(&k),
+            Page::Settings => {
+                self.settings_view(&k, style, &KitEnv::of(cx), cx.is_reduced_motion())
+            }
             Page::Empty => self.empty_state(&k),
         };
         Panes {
@@ -318,7 +320,7 @@ impl App {
             .w_full()
             .h((settings_font.size + 14.).max(32.))
             .key("settings")
-            .on_press(|s: &mut App, _: &mut Tx| s.show(Page::Settings));
+            .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx));
 
         col()
             .key("sidebar-scope")

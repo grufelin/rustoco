@@ -11,7 +11,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::{Arc, Condvar, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -694,6 +698,387 @@ impl Connection {
             let _ = child.wait();
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeInfo {
+    pub protocol_version: i64,
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
+    pub can_resume: bool,
+    pub prompt_capabilities: PromptCapabilities,
+}
+
+impl ProbeInfo {
+    pub fn summary(&self) -> String {
+        let mut parts = vec![format!("ACP v{}", self.protocol_version)];
+        if let Some(name) = self.agent_name.as_deref().filter(|s| !s.is_empty()) {
+            match self.agent_version.as_deref().filter(|s| !s.is_empty()) {
+                Some(ver) => parts.push(format!("{name} {ver}")),
+                None => parts.push(name.to_owned()),
+            }
+        }
+        if self.can_resume {
+            parts.push("resume".into());
+        }
+        if self.prompt_capabilities.image {
+            parts.push("images".into());
+        }
+        format!("Connected ({})", parts.join(", "))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeError {
+    pub message: String,
+    pub stderr: String,
+}
+
+struct ProbeState {
+    child: Mutex<Option<Child>>,
+    stderr: Mutex<StderrState>,
+    stderr_done: Condvar,
+    cancelled: AtomicBool,
+}
+
+impl ProbeState {
+    fn push_stderr(&self, text: &str) {
+        self.stderr.lock().unwrap().buffer.push(text);
+    }
+
+    fn finish_stderr(&self) {
+        let mut state = self.stderr.lock().unwrap();
+        state.closed = true;
+        self.stderr_done.notify_all();
+    }
+
+    fn wait_stderr(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.stderr.lock().unwrap();
+        while !state.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = self.stderr_done.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn stderr_snapshot(&self) -> String {
+        self.stderr.lock().unwrap().buffer.snapshot()
+    }
+
+    fn wait_child_exit_briefly(&self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = {
+                let mut guard = self.child.lock().unwrap();
+                guard
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten())
+            };
+            if status.is_some() || Instant::now() >= deadline {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn reap(&self) {
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Non-blocking ACP `initialize` probe against a harmless temporary working directory.
+/// Dropping the handle cancels any in-flight probe and reaps its child process immediately.
+pub struct AgentProbe {
+    state: Arc<ProbeState>,
+    result: mpsc::Receiver<Result<ProbeInfo, ProbeError>>,
+}
+
+impl AgentProbe {
+    pub fn start(
+        program: String,
+        args: Vec<String>,
+        timeout: Duration,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let state = Arc::new(ProbeState {
+            child: Mutex::new(None),
+            stderr: Mutex::new(StderrState {
+                buffer: StderrBuffer::new(),
+                closed: false,
+            }),
+            stderr_done: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("acp-probe".into())
+            .spawn(move || {
+                let outcome = run_probe(&worker_state, &program, &args, timeout);
+                worker_state.reap();
+                if !worker_state.cancelled.load(Ordering::SeqCst) {
+                    let _ = result_tx.send(outcome);
+                    wake();
+                }
+            });
+        Self {
+            state,
+            result: result_rx,
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<Result<ProbeInfo, ProbeError>> {
+        self.result.try_recv().ok()
+    }
+}
+
+impl Drop for AgentProbe {
+    fn drop(&mut self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        self.state.reap();
+    }
+}
+
+fn parse_probe_response(message: &Value) -> Result<Option<ProbeInfo>, String> {
+    if message["jsonrpc"] != "2.0" {
+        return Err("ACP agent sent a message without JSON-RPC 2.0 framing".into());
+    }
+    if message.get("method").is_some() {
+        return Ok(None);
+    }
+    if message["id"].as_i64() != Some(1) {
+        return Ok(None);
+    }
+    let result = session::rpc_result(message, "initialize")?;
+    let protocol_version = result["protocolVersion"].as_i64().ok_or_else(|| {
+        format!(
+            "unsupported ACP protocol version {}",
+            result["protocolVersion"]
+        )
+    })?;
+    if protocol_version != 1 {
+        return Err(format!(
+            "unsupported ACP protocol version {protocol_version}"
+        ));
+    }
+    let agent_info = result.get("agentInfo");
+    let agent_name = agent_info
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let agent_version = agent_info
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let caps = &result["agentCapabilities"];
+    let can_resume =
+        caps["sessionCapabilities"]["resume"].is_object() || caps["loadSession"] == true;
+    let prompt_capabilities =
+        session::parse_prompt_capabilities(result).unwrap_or_else(PromptCapabilities::default);
+    Ok(Some(ProbeInfo {
+        protocol_version,
+        agent_name,
+        agent_version,
+        can_resume,
+        prompt_capabilities,
+    }))
+}
+
+fn run_probe(
+    state: &Arc<ProbeState>,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<ProbeInfo, ProbeError> {
+    let temp_dir = tempfile::tempdir().map_err(|error| ProbeError {
+        message: format!("create probe working directory: {error}"),
+        stderr: String::new(),
+    })?;
+    if state.cancelled.load(Ordering::SeqCst) {
+        return Err(ProbeError {
+            message: "Connection test cancelled".into(),
+            stderr: String::new(),
+        });
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(temp_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| ProbeError {
+            message: format!("Failed to start {program}: {error}"),
+            stderr: String::new(),
+        })?;
+    let mut stdin = child.stdin.take().expect("piped probe stdin");
+    let stdout = child.stdout.take().expect("piped probe stdout");
+    let stderr = child.stderr.take().expect("piped probe stderr");
+    {
+        let mut guard = state.child.lock().unwrap();
+        if state.cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProbeError {
+                message: "Connection test cancelled".into(),
+                stderr: String::new(),
+            });
+        }
+        *guard = Some(child);
+    }
+
+    let stderr_state = Arc::clone(state);
+    let _ = thread::Builder::new()
+        .name("acp-probe-stderr".into())
+        .spawn(move || {
+            let mut stderr = stderr;
+            let mut chunk = [0u8; 4096];
+            let mut pending_utf8 = Vec::new();
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => {
+                        if !pending_utf8.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending_utf8);
+                            stderr_state.push_stderr(&tail);
+                        }
+                        stderr_state.finish_stderr();
+                        break;
+                    }
+                    Ok(n) => {
+                        pending_utf8.extend_from_slice(&chunk[..n]);
+                        let text = drain_valid_utf8(&mut pending_utf8);
+                        if !text.is_empty() {
+                            stderr_state.push_stderr(&text);
+                        }
+                    }
+                }
+            }
+        });
+
+    let init_request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+        },
+    });
+    let mut line = init_request.to_string();
+    line.push('\n');
+    if let Err(error) = stdin
+        .write_all(line.as_bytes())
+        .and_then(|()| stdin.flush())
+    {
+        state.reap();
+        state.wait_stderr(Duration::from_millis(150));
+        return Err(ProbeError {
+            message: format!("Failed to send ACP initialize: {error}"),
+            stderr: state.stderr_snapshot(),
+        });
+    }
+
+    let (io_tx, io_rx) = mpsc::channel::<Result<ProbeInfo, String>>();
+    let reader_state = Arc::clone(state);
+    let _ = thread::Builder::new()
+        .name("acp-probe-stdout".into())
+        .spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) => {
+                        reader_state.wait_stderr(Duration::from_millis(150));
+                        let status =
+                            reader_state.wait_child_exit_briefly(Duration::from_millis(50));
+                        let message = match status {
+                            Some(status) => format!("ACP agent exited ({status})"),
+                            None => "ACP agent closed stdout before responding".into(),
+                        };
+                        let _ = io_tx.send(Err(message));
+                        break;
+                    }
+                    Ok(_) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(&line) {
+                            Ok(msg) => match parse_probe_response(&msg) {
+                                Ok(Some(info)) => {
+                                    let _ = io_tx.send(Ok(info));
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let _ = io_tx.send(Err(err));
+                                    break;
+                                }
+                            },
+                            Err(error) => {
+                                let _ = io_tx.send(Err(format!("invalid ACP message: {error}")));
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = io_tx.send(Err(format!("read ACP stdout: {error}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+    let outcome = match io_rx.recv_timeout(timeout) {
+        Ok(Ok(info)) => Ok(info),
+        Ok(Err(message)) => {
+            state.reap();
+            state.wait_stderr(Duration::from_millis(100));
+            Err(ProbeError {
+                message,
+                stderr: state.stderr_snapshot(),
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            state.reap();
+            state.wait_stderr(Duration::from_millis(100));
+            let secs = timeout.as_secs_f32();
+            let timeout_label = if (secs - secs.round()).abs() < 0.05 && secs >= 1.0 {
+                format!("{}s", secs.round() as u64)
+            } else {
+                format!("{secs:.1}s")
+            };
+            Err(ProbeError {
+                message: format!("Timed out after {timeout_label} waiting for ACP initialize"),
+                stderr: state.stderr_snapshot(),
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            state.reap();
+            state.wait_stderr(Duration::from_millis(100));
+            Err(ProbeError {
+                message: "ACP connection probe aborted".into(),
+                stderr: state.stderr_snapshot(),
+            })
+        }
+    };
+    drop(stdin);
+    state.reap();
+    outcome
 }
 
 pub fn encode_base64(input: &[u8]) -> String {

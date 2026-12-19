@@ -26,6 +26,20 @@ pub struct Agent {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSource {
+    /// Defined explicitly in `agents.json`.
+    Configured,
+    /// Auto-discovered on `PATH` (not persisted in `agents.json`).
+    Discovered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEntry {
+    pub agent: Agent,
+    pub source: AgentSource,
+}
+
 impl Agent {
     pub fn validate(&self) -> io::Result<()> {
         if self.name.trim().is_empty() || self.program.trim().is_empty() {
@@ -433,8 +447,12 @@ impl Store {
         write_json(&self.projects_path(), projects)
     }
 
-    pub fn agents(&self) -> io::Result<Vec<Agent>> {
-        let mut agents: Vec<Agent> = match fs::read(self.0.join("agents.json")) {
+    pub fn agents_path(&self) -> PathBuf {
+        self.0.join("agents.json")
+    }
+
+    pub fn configured_agents(&self) -> io::Result<Vec<Agent>> {
+        let agents: Vec<Agent> = match fs::read(self.agents_path()) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
@@ -448,28 +466,98 @@ impl Store {
                 )));
             }
         }
+        Ok(agents)
+    }
+
+    pub fn agent_entries(&self) -> io::Result<Vec<AgentEntry>> {
+        let configured = self.configured_agents()?;
+        let mut entries: Vec<AgentEntry> = configured
+            .into_iter()
+            .map(|agent| AgentEntry {
+                agent,
+                source: AgentSource::Configured,
+            })
+            .collect();
         for (name, program, args) in [
             ("OpenCode", "opencode", &["acp"][..]),
             ("Codex", "codex-acp", &[]),
             ("Claude", "claude-agent-acp", &[]),
             ("Gemini", "gemini", &["--acp"]),
         ] {
-            if agents.iter().any(|a| a.name == name) {
+            if entries.iter().any(|entry| entry.agent.name == name) {
                 continue;
             }
             if let Some(path) = platform::executable(program) {
-                agents.push(Agent {
-                    name: name.to_owned(),
-                    program: path.to_string_lossy().into_owned(),
-                    args: args.iter().map(|s| s.to_string()).collect(),
+                entries.push(AgentEntry {
+                    agent: Agent {
+                        name: name.to_owned(),
+                        program: path.to_string_lossy().into_owned(),
+                        args: args.iter().map(|s| s.to_string()).collect(),
+                    },
+                    source: AgentSource::Discovered,
                 });
             }
         }
-        Ok(agents)
+        Ok(entries)
+    }
+
+    #[cfg(test)]
+    pub fn agents(&self) -> io::Result<Vec<Agent>> {
+        Ok(self
+            .agent_entries()?
+            .into_iter()
+            .map(|entry| entry.agent)
+            .collect())
     }
 
     pub fn save_agents(&self, agents: &[Agent]) -> io::Result<()> {
-        write_json(&self.0.join("agents.json"), agents)
+        write_json(&self.agents_path(), agents)
+    }
+
+    pub fn upsert_agent(
+        &self,
+        original_name: Option<&str>,
+        agent: Agent,
+    ) -> io::Result<Vec<AgentEntry>> {
+        agent.validate()?;
+        let mut configured = self.configured_agents()?;
+        match original_name {
+            Some(old) if old != agent.name => {
+                if configured.iter().any(|a| a.name == agent.name) {
+                    return Err(io::Error::other(format!(
+                        "Duplicate agent name: {}",
+                        agent.name
+                    )));
+                }
+                if let Some(slot) = configured.iter_mut().find(|a| a.name == old) {
+                    *slot = agent;
+                } else {
+                    configured.push(agent);
+                }
+            }
+            _ => {
+                if let Some(slot) = configured.iter_mut().find(|a| a.name == agent.name) {
+                    *slot = agent;
+                } else {
+                    configured.push(agent);
+                }
+            }
+        }
+        self.save_agents(&configured)?;
+        self.agent_entries()
+    }
+
+    pub fn remove_agent(&self, name: &str) -> io::Result<Vec<AgentEntry>> {
+        let mut configured = self.configured_agents()?;
+        let Some(pos) = configured.iter().position(|a| a.name == name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Agent {name:?} is not configured in agents.json"),
+            ));
+        };
+        configured.remove(pos);
+        self.save_agents(&configured)?;
+        self.agent_entries()
     }
 
     pub fn create(&self, history: &History) -> io::Result<PathBuf> {
@@ -876,4 +964,54 @@ fn user_message_with_attachments_round_trips_and_plain_stays_backwards_compatibl
     }))
     .unwrap();
     assert_eq!(partial, Message::User("Only text".into()));
+}
+
+#[test]
+fn upsert_and_remove_agent_preserves_sources_and_refuses_to_clobber_malformed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+
+    let custom = Agent {
+        name: "My Custom".into(),
+        program: "/usr/bin/env".into(),
+        args: vec!["my-acp".into()],
+    };
+    let entries = store.upsert_agent(None, custom.clone()).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.agent == custom && e.source == AgentSource::Configured)
+    );
+    // Only explicitly configured entries are persisted into agents.json.
+    assert_eq!(store.configured_agents().unwrap(), vec![custom.clone()]);
+
+    // Renaming replaces the entry in place.
+    let renamed = Agent {
+        name: "Renamed Custom".into(),
+        program: "/usr/bin/env".into(),
+        args: vec!["my-acp-2".into()],
+    };
+    let entries = store
+        .upsert_agent(Some(&custom.name), renamed.clone())
+        .unwrap();
+    assert!(!entries.iter().any(|e| e.agent.name == custom.name));
+    assert_eq!(store.configured_agents().unwrap(), vec![renamed.clone()]);
+
+    // Removing deletes the configured entry cleanly.
+    let entries = store.remove_agent(&renamed.name).unwrap();
+    assert!(!entries.iter().any(|e| e.agent.name == renamed.name));
+    assert!(store.configured_agents().unwrap().is_empty());
+
+    // Removing a non-configured entry returns NotFound.
+    let err = store.remove_agent("DoesNotExist").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // Corrupting agents.json blocks both upsert and remove without overwriting the file.
+    fs::write(store.agents_path(), "{broken json").unwrap();
+    assert!(store.upsert_agent(None, custom).is_err());
+    assert!(store.remove_agent("Anything").is_err());
+    assert_eq!(
+        fs::read_to_string(store.agents_path()).unwrap(),
+        "{broken json"
+    );
 }

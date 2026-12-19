@@ -567,7 +567,7 @@ impl Rpc {
     }
 }
 
-fn rpc_result<'a>(message: &'a Value, method: &str) -> Result<&'a Value, String> {
+pub(super) fn rpc_result<'a>(message: &'a Value, method: &str) -> Result<&'a Value, String> {
     if let Some(error) = message.get("error") {
         let description = error["message"]
             .as_str()
