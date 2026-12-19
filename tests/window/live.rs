@@ -109,6 +109,8 @@ fn live_window() {
     window.tap("session-0");
     wait_text(&window, BACKGROUND_REPLY);
     window.wait("permission-0", |e| e["label"] == "Allow once");
+    window.wait("permission-1", |e| e["label"] == "Reject once");
+    window.wait("permission-preview", |_| true);
     window.snapshot("permission");
     window.tap("permission-0");
     wait_text(&window, APPROVED_REPLY);
@@ -141,6 +143,10 @@ fn live_window() {
     prompt(&window, RESUME_PROMPT);
     wait_text(&window, RESUMED_REPLY);
     window.wait("phase", |e| e["text"] == "Ready");
+    window.tap("disconnect");
+    window.wait("phase", |e| e["text"] == "Saved");
+    window.wait("resume", |_| true);
+    wait_text(&window, RESUMED_REPLY);
 }
 
 fn wait_text(window: &Window, text: &str) {
@@ -232,8 +238,22 @@ fn fixture_agent() {
             send(
                 json!({"id": "permission", "method": "session/request_permission", "params": {
                     "sessionId": session,
-                    "toolCall": {"toolCallId": "review", "title": "Review fixture change"},
-                    "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+                    "toolCall": {
+                        "toolCallId": "review",
+                        "title": "Review fixture change",
+                        "kind": "edit",
+                        "locations": [{"path": "fixture.txt", "line": 1}],
+                        "content": [{
+                            "type": "diff",
+                            "path": "fixture.txt",
+                            "oldText": "before\n",
+                            "newText": "after\n",
+                        }],
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject once", "kind": "reject_once"},
+                    ],
                 }}),
             );
             let permission = read();
