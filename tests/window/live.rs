@@ -10,7 +10,6 @@ use std::{
 
 const FIRST_PROMPT: &str = "Run the first turn";
 const SECOND_PROMPT: &str = "Run the second turn";
-const RESUME_PROMPT: &str = "Run after restoring";
 const FIRST_CHUNK: &str = "First reply";
 const BACKGROUND_REPLY: &str = "First reply continued in the background";
 const APPROVED_REPLY: &str = "First reply continued in the background and was approved";
@@ -148,8 +147,23 @@ fn live_window() {
     window.tap("resume");
     window.wait("phase", |e| e["text"] == "Ready");
     window.wait("composer-config-model", |_| true);
-    prompt(&window, RESUME_PROMPT);
+    // Attach a file via the composer attach popover, then use `/` command and `@` file mention popovers.
+    window.tap("composer-attach");
+    type_into(&window, "attach-path-input", "Cargo.toml");
+    window.tap("attach-path-confirm");
+    window.wait("attachment-chip-0", |_| true);
+    type_into(&window, "draft", "/re");
+    window.wait("suggest-item-0", |e| e["label"] == "/review");
+    window.tap("suggest-item-0");
+    window.call(
+        "input",
+        json!({"events": [{"type": "type", "text": "@AGENTS.md"}], "awaitFrame": true}),
+    );
+    window.wait("suggest-item-0", |e| e["label"] == "AGENTS.md");
+    window.tap("suggest-item-0");
+    window.tap("send");
     wait_text(&window, RESUMED_REPLY);
+    window.wait("message-attachment-0", |_| true);
     window.wait("phase", |e| e["text"] == "Ready");
     window.tap("disconnect");
     window.wait("phase", |e| e["text"] == "Saved");
@@ -210,7 +224,11 @@ fn fixture_agent() {
     let initialize = read();
     assert_eq!(initialize["method"], "initialize");
     send(json!({"id": initialize["id"], "result": {
-        "protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "sessionCapabilities": {"resume": {}},
+            "promptCapabilities": {"image": true, "embeddedContext": true},
+        },
     }}));
     let mut model = "fast".to_owned();
     let mut mode = "code".to_owned();
@@ -263,6 +281,17 @@ fn fixture_agent() {
         }));
         id
     };
+    send(json!({"method": "session/update", "params": {
+        "sessionId": session,
+        "update": {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{
+                "name": "review",
+                "description": "Review project files",
+                "input": {"hint": "path"},
+            }],
+        },
+    }}));
 
     let prompt = loop {
         let msg = read();
@@ -383,7 +412,26 @@ fn fixture_agent() {
             send(reply(SECOND_REPLY));
             "end_turn"
         }
-        (true, Some(RESUME_PROMPT)) => {
+        (true, Some(text)) if text.starts_with("/review ") => {
+            let blocks = prompt["params"]["prompt"].as_array().unwrap();
+            assert!(
+                blocks.iter().any(|b| {
+                    b["type"] == "resource"
+                        && b["resource"]["uri"]
+                            .as_str()
+                            .is_some_and(|u| u.ends_with("/Cargo.toml"))
+                }),
+                "expected embedded Cargo.toml resource block: {blocks:?}"
+            );
+            assert!(
+                blocks.iter().any(|b| {
+                    b["type"] == "resource"
+                        && b["resource"]["uri"]
+                            .as_str()
+                            .is_some_and(|u| u.ends_with("/AGENTS.md"))
+                }),
+                "expected embedded AGENTS.md mention block: {blocks:?}"
+            );
             send(reply(RESUMED_REPLY));
             "end_turn"
         }
