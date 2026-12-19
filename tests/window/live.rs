@@ -60,6 +60,18 @@ fn live_window() {
     prompt(&window, SECOND_PROMPT);
     wait_text(&window, SECOND_REPLY);
     window.wait("phase", |e| e["text"] == "Ready");
+    let plan_header = window.find("Tasks 2/2", |e| {
+        e["key"].as_str().is_some_and(|k| k.starts_with("trace-")) && e["label"] == "Tasks 2/2"
+    });
+    window.tap(plan_header["key"].as_str().unwrap());
+    window.wait("tasks", |_| true);
+    let edit_header = window.find("Update notes", |e| {
+        e["key"].as_str().is_some_and(|k| k.starts_with("trace-")) && e["label"] == "Update notes"
+    });
+    window.tap(edit_header["key"].as_str().unwrap());
+    window.find("diff line", |e| {
+        e["text"].as_str().is_some_and(|t| t.contains("+new"))
+    });
 
     // Permission checkpoints the first transcript while the second conversation is visible.
     fs::write(config.join("release-background"), []).unwrap();
@@ -237,6 +249,53 @@ fn fixture_agent() {
             "cancelled"
         }
         (false, Some(SECOND_PROMPT)) => {
+            send(json!({"method": "session/update", "params": {
+                "sessionId": session, "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "**Checking status**\nAll clear"},
+                },
+            }}));
+            send(json!({"method": "session/update", "params": {
+                "sessionId": session, "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "Inspect", "status": "completed", "priority": "high"},
+                        {"content": "Reply", "status": "in_progress"},
+                    ],
+                },
+            }}));
+            send(json!({"method": "session/update", "params": {
+                "sessionId": session, "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "edit-1",
+                    "title": "Update notes",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "locations": [{"path": "notes.txt", "line": 1}],
+                },
+            }}));
+            send(json!({"method": "session/update", "params": {
+                "sessionId": session, "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "edit-1",
+                    "status": "completed",
+                    "content": [{
+                        "type": "diff",
+                        "path": "notes.txt",
+                        "oldText": "old\n",
+                        "newText": "new\n",
+                    }],
+                },
+            }}));
+            send(json!({"method": "session/update", "params": {
+                "sessionId": session, "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "Inspect", "status": "completed"},
+                        {"content": "Reply", "status": "completed"},
+                    ],
+                },
+            }}));
             send(reply(SECOND_REPLY));
             "end_turn"
         }
