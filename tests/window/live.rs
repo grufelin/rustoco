@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIRST_TITLE: &str = "Original conversation";
 const FIRST_PROMPT: &str = "Run the first turn";
 const SECOND_PROMPT: &str = "Run the second turn";
 const RESUME_PROMPT: &str = "Run after restoring";
@@ -39,28 +38,31 @@ fn live_window() {
     )
     .unwrap();
 
+    let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let mut window = Window::launch_with(&[], home);
-    window.wait("agent-0", |_| true);
-    type_into(&window, "session-title", FIRST_TITLE);
-    window.tap("start-session");
+    window.wait("empty-state", |_| true);
+    window.tap("add-project");
+    type_into(&window, "add-project-path", cwd.to_str().unwrap());
+    window.tap("confirm-add-project");
+
+    window.wait("project-proj-1", |_| true);
     window.wait("session-0", |_| true);
-    window.wait("phase", |e| e["text"] == "Ready");
+    window.wait("draft-agent-0", |_| true);
+    window.wait("phase", |e| e["text"] == "Draft");
     prompt(&window, FIRST_PROMPT);
     wait_text(&window, FIRST_PROMPT);
     window.wait("prose", |_| true);
     wait_text(&window, FIRST_CHUNK);
 
-    window.tap("new-session");
-    window.tap("start-session");
+    window.tap("project-new-proj-1");
     window.wait("session-1", |_| true);
-    window.wait("phase", |e| e["text"] == "Ready");
+    window.wait("phase", |e| e["text"] == "Draft");
     prompt(&window, SECOND_PROMPT);
     wait_text(&window, SECOND_REPLY);
     window.wait("phase", |e| e["text"] == "Ready");
 
     // Permission checkpoints the first transcript while the second conversation is visible.
     fs::write(config.join("release-background"), []).unwrap();
-    let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let original_id = until("background transcript checkpoint", || {
         fs::read_dir(config.join("sessions"))
             .unwrap()
@@ -72,7 +74,7 @@ fn live_window() {
                 if !messages.contains(&json!({"Assistant": BACKGROUND_REPLY})) {
                     return None;
                 }
-                assert_eq!(history["title"], FIRST_TITLE);
+                assert_eq!(history["title"], FIRST_PROMPT);
                 assert_eq!(history["agent"], "Window fixture");
                 assert_eq!(history["cwd"], json!(cwd));
                 Some(history["remote"].as_str().unwrap().to_owned())
@@ -86,6 +88,11 @@ fn live_window() {
             .iter()
             .any(|e| { e["key"] == "permission-0" || e["text"] == BACKGROUND_REPLY })
     );
+
+    // Collapsing the project surfaces an attention indicator while a background session needs permission.
+    window.tap("project-proj-1");
+    window.wait("project-attention-proj-1", |_| true);
+    window.tap("project-proj-1");
 
     window.tap("session-0");
     wait_text(&window, BACKGROUND_REPLY);
@@ -106,12 +113,13 @@ fn live_window() {
     fs::remove_file(socket).unwrap();
 
     let window = Window::launch_with(&[], home);
+    window.wait("project-proj-1", |_| true);
     window.wait("session-1", |_| true);
-    let original = window.find(FIRST_TITLE, |e| {
+    let original = window.find(FIRST_PROMPT, |e| {
         e["key"]
             .as_str()
             .is_some_and(|key| key.starts_with("session-"))
-            && e["label"] == FIRST_TITLE
+            && e["label"] == FIRST_PROMPT
     });
     window.tap(original["key"].as_str().unwrap());
     window.wait("phase", |e| e["text"] == "Saved");

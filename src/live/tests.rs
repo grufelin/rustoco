@@ -383,6 +383,86 @@ fn background_completion_marks_unread_and_clears_on_select() {
 }
 
 #[test]
+fn draft_first_prompt_spawns_agent_auto_titles_and_persists_reply() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("demo");
+    fs::create_dir(&repo).unwrap();
+    let store = Store(dir.path().into());
+    let script = concat!(
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n';"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"live-1"}}\n';"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}\n';"#,
+        r#"printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n';"#,
+        "sleep 5",
+    );
+    store
+        .save_agents(&[Agent {
+            name: "Scripted".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        }])
+        .unwrap();
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "demo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: None,
+        }])
+        .unwrap();
+
+    let mut rt = boot(Store(dir.path().into()));
+    assert_eq!(rt.state.sessions[0].session.phase, Phase::Draft);
+    assert_eq!(rt.state.sessions[0].session.history.title, "New session");
+
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Summarize project status");
+    click(&mut rt, "send");
+
+    // Auto-title applied immediately and agent handshake + first prompt completes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.sessions[0].session.phase != Phase::Ready
+        || rt.state.sessions[0].session.history.messages.len() < 2
+    {
+        advance(&mut rt, 0.05);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for scripted turn; phase={:?}, msgs={:?}",
+            rt.state.sessions[0].session.phase,
+            rt.state.sessions[0].session.history.messages
+        );
+    }
+    assert_eq!(
+        rt.state.sessions[0].session.history.title,
+        "Summarize project status"
+    );
+    assert_eq!(
+        rt.state.sessions[0].session.history.messages,
+        vec![
+            Message::User("Summarize project status".into()),
+            Message::Assistant("All done".into()),
+        ]
+    );
+    assert_eq!(
+        rt.state.sessions[0].session.history.remote.as_deref(),
+        Some("live-1")
+    );
+
+    // Deleting the live session stops the process and removes its file from disk.
+    click(&mut rt, "delete-session");
+    click(&mut rt, "confirm-delete-session");
+    assert!(rt.state.sessions.is_empty());
+    assert!(store.histories().unwrap().is_empty());
+}
+
+#[test]
 fn consecutive_tool_calls_expand_individually() {
     let history = History {
         agent: "Fixture".into(),
