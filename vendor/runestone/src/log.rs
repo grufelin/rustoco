@@ -5,10 +5,20 @@ use rune::{Color, El, GrowthSpec, ScrollSpec, TextSelection, TextStyle, col, tex
 pub struct Log {
     text: String,
     rows: Vec<Range<usize>>,
+    version: u64,
 }
 
 /// Cap the work of shaping one virtual row, including a megabyte on a single source line.
 const ROW_BYTES: usize = 256;
+
+fn content_version(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 impl Log {
     pub fn new(text: String) -> Self {
@@ -32,7 +42,12 @@ impl Log {
             rows.push(offset..offset + line.len());
             start += source_len + 1;
         }
-        Self { text, rows }
+        let version = content_version(&text);
+        Self {
+            text,
+            rows,
+            version,
+        }
     }
 
     fn source_selection(&self, selection: &TextSelection) -> Option<String> {
@@ -91,7 +106,7 @@ impl Log {
                                 .selectable(true)
                         },
                     )
-                    .virtual_rows_version(0),
+                    .virtual_rows_version(self.version),
             )
     }
 }

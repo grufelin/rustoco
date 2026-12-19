@@ -50,7 +50,7 @@ pub struct Task {
     pub status: Status,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Pending,
     Running,

@@ -1,7 +1,7 @@
 mod row;
-pub use row::{Body, Disclosure, Row, Status, Task, plain_text};
-use row::Surfaces;
 use crate::theme::WindowTheme;
+use row::Surfaces;
+pub use row::{Body, Disclosure, Row, Status, Task, plain_text};
 use rune::{El, GrowthSpec, Icon, ScrollSpec, Tx, col, el};
 use rune_kit_core::{IconButton, Kit, KitEnv, scroll_bar};
 use std::{cell::Cell, rc::Rc};
@@ -114,6 +114,7 @@ impl Transcript {
                                         target.latest(tx)
                                     } else {
                                         target.following.set(false);
+                                        tx.release_stick_bottom(&target.key);
                                         tx.keep_on_screen(&key)
                                     }
                                 },
