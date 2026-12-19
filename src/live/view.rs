@@ -1,8 +1,8 @@
 use super::{
     Action, App, MenuTarget, Page, Phase, ProjectAttention, Shell, Tx, icons,
-    transcript::{Conversation, SessionStatus},
+    transcript::{Conversation, SessionStatus, permission_kind_label},
 };
-use crate::storage::normalize_path;
+use crate::{session::PermissionOptionKind, storage::normalize_path};
 use rune::{Cx, El, Key, KeyEvent, Mods, ScrollSpec, col, el, icon, row, text};
 use rune_adwaita::icons as adw_icons;
 use rune_kit_core::{
@@ -373,7 +373,9 @@ impl App {
             || c.unread
             || matches!(
                 status_kind,
-                SessionStatus::NeedsPermission | SessionStatus::Running
+                SessionStatus::NeedsPermission
+                    | SessionStatus::Running
+                    | SessionStatus::Disconnected
             );
         let title_font = if emphasized { k.ty.ui_medium } else { k.ty.ui };
         let small_font = k.ty.small;
@@ -536,7 +538,7 @@ impl App {
                     .color(k.c.std_text)
                     .key("phase"),
             );
-        if matches!(session.phase, Phase::Saved | Phase::Disconnected(_)) {
+        if matches!(session.phase, Phase::Saved | Phase::Disconnected { .. }) {
             header = header.child(
                 Button::new(if h.remote.is_some() {
                     "Resume"
@@ -546,6 +548,15 @@ impl App {
                 .build(k)
                 .key("resume")
                 .on_press(move |s: &mut App, _: &mut Tx| s.connect(conv_id)),
+            );
+        } else if session.is_live() {
+            header = header.child(
+                Button::new("Disconnect")
+                    .variant(ButtonVariant::Neutral)
+                    .help("Stop the running agent process")
+                    .build(k)
+                    .key("disconnect")
+                    .on_press(move |s: &mut App, _: &mut Tx| s.disconnect(conv_id)),
             );
         }
         header = header
@@ -574,8 +585,8 @@ impl App {
         if let Some(error) = &session.save_error {
             body = body.child(plain_text(error, k).padding(12.));
         }
-        if let Phase::Disconnected(error) = &session.phase {
-            body = body.child(plain_text(error, k).padding(12.).key("disconnected"));
+        if let Phase::Disconnected { error, stderr } = &session.phase {
+            body = body.child(self.diagnostic_card(conv_id, c, error, stderr, style, env));
         }
 
         if session.phase == Phase::Draft && c.rows.is_empty() {
@@ -683,45 +694,7 @@ impl App {
         }
 
         if let Some(request) = session.requests.front() {
-            let mut buttons = row().gap(6.).flex_wrap();
-            for (n, (option, label)) in request.options.iter().enumerate() {
-                let id = request.id.clone();
-                let option = option.clone();
-                buttons = buttons.child(
-                    Button::new(label)
-                        .build(k)
-                        .key(format!("permission-{n}"))
-                        .on_press(move |s: &mut Self, _: &mut Tx| {
-                            if let Some(conv) = s.find_session_mut(conv_id) {
-                                s.error = conv.session.answer(id.clone(), Some(&option)).err();
-                            }
-                        }),
-                );
-            }
-            let id = request.id.clone();
-            buttons = buttons.child(
-                Button::new("Dismiss")
-                    .variant(ButtonVariant::Ghost)
-                    .build(k)
-                    .key("dismiss")
-                    .on_press(move |s: &mut Self, _: &mut Tx| {
-                        if let Some(conv) = s.find_session_mut(conv_id) {
-                            s.error = conv.session.answer(id.clone(), None).err();
-                        }
-                    }),
-            );
-            body = body.child(
-                col()
-                    .key("request")
-                    .padding(14.)
-                    .gap(8.)
-                    .fill(k.c.page)
-                    .child(plain_text(
-                        &format!("{} requests permission · {}", h.agent, request.title),
-                        k,
-                    ))
-                    .child(buttons),
-            );
+            body = body.child(self.approval_card(conv_id, c, request, style, env));
         }
 
         let can_send = session.phase == Phase::Ready
@@ -762,6 +735,350 @@ impl App {
                 .shrink_by(0.)
                 .child(composer.w_full().max_w(838.).padding(14.)),
         )
+    }
+
+    fn diagnostic_card(
+        &self,
+        conv_id: usize,
+        c: &Conversation,
+        error: &str,
+        stderr: &str,
+        style: &WindowTheme,
+        env: &KitEnv,
+    ) -> El {
+        let card_kit = style.card.kit(env);
+        let recessed = style.recessed.kit(env);
+        let retry_label = if c.session.history.remote.is_some() {
+            "Reconnect"
+        } else {
+            "Retry"
+        };
+
+        let mut card = col()
+            .key("disconnected")
+            .w_full()
+            .max_w(838.)
+            .padding(14.)
+            .gap(10.)
+            .fill(card_kit.c.page)
+            .border(1., card_kit.c.danger.border)
+            .radius(12.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        icon(card_kit.glyph.circle_x, 18.)
+                            .color(card_kit.c.danger.fg)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text("Agent disconnected")
+                            .font(card_kit.ty.ui_medium)
+                            .color(card_kit.c.danger.fg)
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new(retry_label)
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Submit)
+                            .build(&card_kit)
+                            .key("diagnostic-retry")
+                            .on_press(move |s: &mut App, _: &mut Tx| s.connect(conv_id)),
+                    ),
+            )
+            .child(plain_text(error, &card_kit).key("diagnostic-error"));
+
+        if !stderr.trim().is_empty() {
+            let line_count = stderr.lines().count();
+            let noun = if line_count == 1 { "line" } else { "lines" };
+            let toggle_title = format!("Agent stderr ({line_count} {noun})");
+            let expanded = c.stderr_expanded;
+            let chevron = if expanded {
+                card_kit.glyph.chevron_down
+            } else {
+                card_kit.glyph.caret_right
+            };
+            let small_font = card_kit.ty.small_medium;
+            let muted = card_kit.c.text_muted;
+            let icon_muted = card_kit.c.icon_muted;
+            let toggle_text = toggle_title.clone();
+
+            card = card.child(
+                Button::new(&toggle_title)
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .label_with(move |_, _| {
+                        row()
+                            .center_y()
+                            .gap(6.)
+                            .child(icon(chevron, 14.).color(icon_muted).a11y_hidden())
+                            .child(text(toggle_text).font(small_font).color(muted))
+                    })
+                    .build(&card_kit)
+                    .key("stderr-toggle")
+                    .expanded(expanded)
+                    .on_press(move |s: &mut App, _: &mut Tx| {
+                        if let Some(conv) = s.find_session_mut(conv_id) {
+                            conv.toggle_stderr();
+                        }
+                    }),
+            );
+
+            if expanded && let Some(log) = c.stderr_log() {
+                let pane = log.pane_capped::<Self>(
+                    "stderr-log",
+                    recessed.ty.small.mono(),
+                    recessed.c.std_text,
+                    180.,
+                );
+                card = card.child(
+                    col()
+                        .w_full()
+                        .py(8.)
+                        .fill(recessed.c.page)
+                        .clip_rounded(8.)
+                        .child(
+                            scroll_bar(&recessed, "stderr-log-area", "stderr-log", pane).w_full(),
+                        ),
+                );
+            }
+        }
+
+        col()
+            .w_full()
+            .items_center()
+            .shrink_by(0.)
+            .px(14.)
+            .pb(6.)
+            .child(card)
+    }
+
+    fn approval_card(
+        &self,
+        conv_id: usize,
+        c: &Conversation,
+        request: &crate::session::Permission,
+        style: &WindowTheme,
+        env: &KitEnv,
+    ) -> El {
+        let card_kit = style.card.kit(env);
+        let recessed = style.recessed.kit(env);
+        let agent = &c.session.history.agent;
+        let queue_len = c.session.requests.len();
+        let preview_log = c.permission_log();
+        let preview_open = c.is_permission_preview_open();
+
+        let lead_icon = if request.kind.is_some() {
+            icons::for_tool_kind(request.kind.as_deref())
+        } else {
+            &icons::ALERT
+        };
+        let eyebrow = match permission_kind_label(request.kind.as_deref()) {
+            Some(kind_label) => format!("{agent} requests permission · {kind_label}"),
+            None => format!("{agent} requests permission"),
+        };
+
+        let mut header_row = row()
+            .w_full()
+            .center_y()
+            .gap(10.)
+            .child(
+                icon(lead_icon, 18.)
+                    .color(card_kit.c.warning.fg)
+                    .a11y_hidden(),
+            )
+            .child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .gap(2.)
+                    .child(
+                        text(eyebrow)
+                            .key("permission-agent")
+                            .font(card_kit.ty.small_medium)
+                            .color(card_kit.c.warning.fg)
+                            .truncate(),
+                    )
+                    .child(
+                        text(&request.title)
+                            .key("permission-title")
+                            .font(card_kit.ty.ui_medium)
+                            .color(card_kit.c.text_strong)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+            );
+
+        if queue_len > 1 {
+            header_row = header_row.child(
+                text(format!("1 of {queue_len} pending"))
+                    .key("permission-queue")
+                    .font(card_kit.ty.small_medium)
+                    .color(card_kit.c.warning.fg)
+                    .px(8.)
+                    .py(3.)
+                    .fill(card_kit.c.warning.bg)
+                    .radius(6.)
+                    .shrink_by(0.),
+            );
+        }
+
+        if preview_log.is_some() {
+            header_row = header_row.child(
+                Button::new(if preview_open {
+                    "Hide details"
+                } else {
+                    "Show details"
+                })
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .build(&card_kit)
+                .key("permission-toggle-preview")
+                .expanded(preview_open)
+                .on_press(move |s: &mut App, _: &mut Tx| {
+                    if let Some(conv) = s.find_session_mut(conv_id) {
+                        conv.toggle_permission_preview();
+                    }
+                }),
+            );
+        }
+
+        let has_allow_once = request
+            .options
+            .iter()
+            .any(|opt| opt.kind == PermissionOptionKind::AllowOnce);
+        let has_reject_always = request
+            .options
+            .iter()
+            .any(|opt| opt.kind == PermissionOptionKind::RejectAlways);
+
+        let mut buttons = row().gap(6.).flex_wrap().center_y();
+        for (n, option) in request.options.iter().enumerate() {
+            let id = request.id.clone();
+            let option_id = option.id.clone();
+            let label = option.name.clone();
+            let variant = match option.kind {
+                PermissionOptionKind::AllowOnce => ButtonVariant::Submit,
+                PermissionOptionKind::AllowAlways => {
+                    if has_allow_once {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Submit
+                    }
+                }
+                PermissionOptionKind::RejectOnce => {
+                    if has_reject_always {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Danger
+                    }
+                }
+                PermissionOptionKind::RejectAlways => ButtonVariant::Danger,
+                PermissionOptionKind::Other(_) => ButtonVariant::Neutral,
+            };
+            let shortcut = (n < 9).then(|| format!("{}", n + 1));
+            let help_text = match &shortcut {
+                Some(key) => format!("{} (shortcut: {key})", option.name),
+                None => option.name.clone(),
+            };
+            let ui_font = card_kit.ty.ui_medium;
+            let key_font = card_kit.ty.small.mono();
+            buttons = buttons.child(
+                Button::new(&option.name)
+                    .variant(variant)
+                    .help(&help_text)
+                    .label_with(move |_, ink| {
+                        let mut r = row()
+                            .center_y()
+                            .gap(6.)
+                            .child(text(label).font(ui_font).color(ink));
+                        if let Some(key) = shortcut {
+                            r = r.child(text(key).font(key_font).color(ink.alpha(0.7)));
+                        }
+                        r
+                    })
+                    .build(&card_kit)
+                    .key(format!("permission-{n}"))
+                    .on_press(move |s: &mut Self, _: &mut Tx| {
+                        s.answer_permission(conv_id, id.clone(), Some(&option_id));
+                    }),
+            );
+        }
+
+        let id = request.id.clone();
+        let dismiss_font = card_kit.ty.ui;
+        let esc_font = card_kit.ty.small.mono();
+        buttons = buttons.child(
+            Button::new("Dismiss")
+                .variant(ButtonVariant::Ghost)
+                .help("Dismiss permission request (shortcut: Esc)")
+                .label_with(move |_, ink| {
+                    row()
+                        .center_y()
+                        .gap(6.)
+                        .child(text("Dismiss").font(dismiss_font).color(ink))
+                        .child(text("Esc").font(esc_font).color(ink.alpha(0.65)))
+                })
+                .build(&card_kit)
+                .key("dismiss")
+                .on_press(move |s: &mut Self, _: &mut Tx| {
+                    s.answer_permission(conv_id, id.clone(), None);
+                }),
+        );
+
+        let mut card = col()
+            .key("request")
+            .role("region")
+            .label("Permission request")
+            .focusable(true)
+            .tab_index(-1)
+            .no_focus_ring()
+            .w_full()
+            .max_w(838.)
+            .padding(14.)
+            .gap(10.)
+            .fill(card_kit.c.page)
+            .border(1., card_kit.c.warning.border)
+            .radius(12.)
+            .child(header_row);
+
+        if preview_open && let Some(log) = preview_log {
+            let pane = log.pane_capped::<Self>(
+                "permission-preview",
+                recessed.ty.small.mono(),
+                recessed.c.std_text,
+                168.,
+            );
+            card = card.child(
+                col()
+                    .w_full()
+                    .py(8.)
+                    .fill(recessed.c.page)
+                    .clip_rounded(8.)
+                    .child(
+                        scroll_bar(
+                            &recessed,
+                            "permission-preview-area",
+                            "permission-preview",
+                            pane,
+                        )
+                        .w_full(),
+                    ),
+            );
+        }
+
+        card = card.child(buttons);
+        col()
+            .w_full()
+            .items_center()
+            .shrink_by(0.)
+            .px(14.)
+            .pt(6.)
+            .child(card)
     }
 
     fn project_menu_popover(&self, k: &Kit) -> Popup {
@@ -817,11 +1134,24 @@ impl App {
         let Some(MenuTarget::Session(conv_id)) = self.menu_target else {
             return el().into();
         };
-        if self.find_session(conv_id).is_none() {
+        let Some(conv) = self.find_session(conv_id) else {
             return el().into();
+        };
+        let mut body = col().gap(4.);
+        if conv.session.is_live() {
+            body = body.child(
+                Button::new("Disconnect")
+                    .variant(ButtonVariant::Ghost)
+                    .build(k)
+                    .w_full()
+                    .key("menu-session-disconnect")
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        s.shell.overlays.dismiss(tx);
+                        s.disconnect(conv_id);
+                    }),
+            );
         }
-        let body = col()
-            .gap(4.)
+        let body = body
             .child(
                 Button::new("Rename…")
                     .variant(ButtonVariant::Ghost)
@@ -842,7 +1172,7 @@ impl App {
             body,
             placement: Placement::BottomEnd,
             width: 196.,
-            max_height: 160.,
+            max_height: 180.,
             menus: vec![],
         }
     }
@@ -1121,7 +1451,9 @@ fn attention_dot(attention: ProjectAttention, k: &Kit, reduced: bool, key: &str)
             .label("Running"),
         ProjectAttention::Running => dot(8., k.c.bg_accent, "Running"),
         ProjectAttention::Unread => dot(7., k.c.success.fg, "Completed"),
-        ProjectAttention::Disconnected => dot(8., k.c.danger.fg, "Disconnected"),
+        ProjectAttention::Disconnected => icon(k.glyph.circle_x, 13.)
+            .color(k.c.danger.fg)
+            .label("Disconnected"),
     };
     elem.key(key.to_owned())
 }
@@ -1145,7 +1477,9 @@ fn session_indicator(status: SessionStatus, k: &Kit, reduced: bool) -> El {
         SessionStatus::Connecting => dot(7., k.c.text_muted, "Connecting"),
         SessionStatus::Ready => dot(7., k.c.success.fg, "Ready"),
         SessionStatus::Unread => dot(8., k.c.success.fg, "Completed"),
-        SessionStatus::Disconnected => dot(8., k.c.danger.fg, "Disconnected"),
+        SessionStatus::Disconnected => icon(k.glyph.circle_x, 13.)
+            .color(k.c.danger.fg)
+            .label("Disconnected"),
         SessionStatus::Draft => el()
             .w(7.)
             .h(7.)

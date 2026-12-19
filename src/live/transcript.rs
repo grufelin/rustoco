@@ -1,6 +1,7 @@
 use super::{Phase, Session, TextEdit};
 use crate::{
-    icons,
+    acp, icons,
+    session::Permission,
     storage::{Message, PlanEntry, ToolContent, ToolLocation},
 };
 use rune::Icon;
@@ -44,8 +45,12 @@ pub(super) struct Conversation {
     pub transcript: Rc<Transcript>,
     pub rows: Vec<Row>,
     pub unread: bool,
+    pub stderr_expanded: bool,
     expanded: HashMap<u64, bool>,
     logs: HashMap<u64, (String, Rc<Log>)>,
+    stderr_log: Option<(String, Rc<Log>)>,
+    permission_log: Option<(String, Rc<Log>)>,
+    permission_preview_collapsed: Option<Value>,
 }
 
 impl Conversation {
@@ -57,8 +62,12 @@ impl Conversation {
             transcript: Transcript::new(id as u64 + 1),
             rows: vec![],
             unread: false,
+            stderr_expanded: false,
             expanded: HashMap::new(),
             logs: HashMap::new(),
+            stderr_log: None,
+            permission_log: None,
+            permission_preview_collapsed: None,
         };
         result.project();
         result
@@ -75,7 +84,7 @@ impl Conversation {
             Phase::Ready => "Ready",
             Phase::Running => "Running",
             Phase::Stopping => "Stopping…",
-            Phase::Disconnected(_) => "Disconnected",
+            Phase::Disconnected { .. } => "Disconnected",
         }
     }
 
@@ -103,7 +112,7 @@ impl Conversation {
             Phase::Draft => SessionStatus::Draft,
             Phase::Connecting => SessionStatus::Connecting,
             Phase::Running | Phase::Stopping => SessionStatus::Running,
-            Phase::Disconnected(_) => SessionStatus::Disconnected,
+            Phase::Disconnected { .. } => SessionStatus::Disconnected,
             Phase::Ready => {
                 if self.unread {
                     SessionStatus::Unread
@@ -126,6 +135,78 @@ impl Conversation {
         self.project();
     }
 
+    pub fn toggle_stderr(&mut self) {
+        self.stderr_expanded = !self.stderr_expanded;
+        self.sync_aux_logs();
+    }
+
+    pub fn stderr_log(&self) -> Option<&Rc<Log>> {
+        self.stderr_log.as_ref().map(|(_, log)| log)
+    }
+
+    pub fn permission_log(&self) -> Option<&Rc<Log>> {
+        self.permission_log.as_ref().map(|(_, log)| log)
+    }
+
+    pub fn is_permission_preview_open(&self) -> bool {
+        self.session
+            .requests
+            .front()
+            .is_some_and(|req| self.permission_preview_collapsed.as_ref() != Some(&req.id))
+    }
+
+    pub fn toggle_permission_preview(&mut self) {
+        let Some(id) = self.session.requests.front().map(|req| req.id.clone()) else {
+            self.permission_preview_collapsed = None;
+            return;
+        };
+        if self.permission_preview_collapsed.as_ref() == Some(&id) {
+            self.permission_preview_collapsed = None;
+        } else {
+            self.permission_preview_collapsed = Some(id);
+        }
+        self.sync_aux_logs();
+    }
+
+    pub fn sync_aux_logs(&mut self) {
+        match &self.session.phase {
+            Phase::Disconnected { stderr, .. } if !stderr.trim().is_empty() => {
+                let needs_update = self
+                    .stderr_log
+                    .as_ref()
+                    .is_none_or(|(cached, _)| cached != stderr);
+                if needs_update {
+                    self.stderr_log = Some((stderr.clone(), Rc::new(Log::new(stderr.clone()))));
+                }
+            }
+            _ => {
+                self.stderr_log = None;
+                self.stderr_expanded = false;
+            }
+        }
+
+        if let Some(req) = self.session.requests.front() {
+            if self.permission_preview_collapsed.as_ref() != Some(&req.id) {
+                self.permission_preview_collapsed = None;
+            }
+            match format_permission_preview(req) {
+                Some(preview) => {
+                    let needs_update = self
+                        .permission_log
+                        .as_ref()
+                        .is_none_or(|(cached, _)| *cached != preview);
+                    if needs_update {
+                        self.permission_log = Some((preview.clone(), Rc::new(Log::new(preview))));
+                    }
+                }
+                None => self.permission_log = None,
+            }
+        } else {
+            self.permission_log = None;
+            self.permission_preview_collapsed = None;
+        }
+    }
+
     fn is_open(&self, id: u64) -> bool {
         self.expanded.get(&id).copied().unwrap_or(false)
     }
@@ -142,6 +223,7 @@ impl Conversation {
     }
 
     pub fn project(&mut self) {
+        self.sync_aux_logs();
         let is_running = matches!(self.session.phase, Phase::Running | Phase::Stopping);
         let len = self.session.history.messages.len();
         self.rows.clear();
@@ -830,6 +912,88 @@ fn format_location(loc: &ToolLocation) -> String {
     match loc.line {
         Some(line) => format!("{}:{line}", loc.path),
         None => loc.path.clone(),
+    }
+}
+
+pub(super) fn permission_kind_label(kind: Option<&str>) -> Option<&str> {
+    match kind {
+        Some("execute") => Some("Command"),
+        Some("edit") => Some("Edit"),
+        Some("delete") => Some("Delete"),
+        Some("move") => Some("Move"),
+        Some("read") => Some("Read"),
+        Some("search") => Some("Search"),
+        Some("fetch") => Some("Fetch"),
+        Some("think") => Some("Think"),
+        Some(other) if !other.trim().is_empty() => Some(other),
+        _ => None,
+    }
+}
+
+pub(super) fn format_permission_preview(request: &Permission) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+
+    if !request.locations.is_empty() {
+        let lines: Vec<String> = request
+            .locations
+            .iter()
+            .map(|loc| match loc.line {
+                Some(line) => format!("{}:{line}", loc.path),
+                None => loc.path.clone(),
+            })
+            .collect();
+        sections.push(format!("LOCATIONS\n{}", lines.join("\n")));
+    }
+
+    if let Some(input) = request.raw_input.as_deref()
+        && !input.trim().is_empty()
+    {
+        let is_exec = request.kind.as_deref() == Some("execute");
+        let single_cmd = is_exec
+            .then(|| extract_single_command_input(input))
+            .flatten();
+        let display_input = single_cmd.as_deref().unwrap_or(input);
+        let heading = if is_exec { "COMMAND" } else { "INPUT" };
+        sections.push(format!("{heading}\n{display_input}"));
+    }
+
+    let mut diff_blocks = Vec::new();
+    let mut text_blocks = Vec::new();
+    let mut terminal_blocks = Vec::new();
+    for item in &request.content {
+        match item {
+            acp::ToolContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => {
+                diff_blocks.push(format_unified_diff(path, old_text.as_deref(), new_text));
+            }
+            acp::ToolContent::Text(text) => {
+                if !text.trim().is_empty() {
+                    text_blocks.push(text.as_str());
+                }
+            }
+            acp::ToolContent::Terminal(id) => {
+                terminal_blocks.push(format!("Terminal: {id}"));
+            }
+        }
+    }
+
+    if !diff_blocks.is_empty() {
+        sections.push(format!("DIFF\n{}", diff_blocks.join("\n\n")));
+    }
+    if !text_blocks.is_empty() {
+        sections.push(format!("DETAILS\n{}", text_blocks.join("\n")));
+    }
+    if !terminal_blocks.is_empty() {
+        sections.push(terminal_blocks.join("\n"));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
     }
 }
 

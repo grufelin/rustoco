@@ -5,15 +5,22 @@ mod session;
 mod tests;
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    borrow::Cow,
+    collections::VecDeque,
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex, Weak, mpsc},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{Arc, Condvar, Mutex, Weak, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
 use session::Session;
+
+const DEFAULT_STDERR_MAX_LINES: usize = 500;
+const DEFAULT_STDERR_MAX_BYTES: usize = 64 * 1024;
+const STDERR_TRUNCATED_BANNER: &str = "[earlier stderr output truncated]\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanEntry {
@@ -52,6 +59,47 @@ pub struct ToolUpdate {
     pub exit_code: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    Other(String),
+}
+
+impl PermissionOptionKind {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw {
+            Some("allow_once") => Self::AllowOnce,
+            Some("allow_always") => Self::AllowAlways,
+            Some("reject_once") => Self::RejectOnce,
+            Some("reject_always") => Self::RejectAlways,
+            Some(other) if !other.is_empty() => Self::Other(other.to_owned()),
+            _ => Self::Other(String::new()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    pub kind: PermissionOptionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub id: Value,
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub locations: Vec<ToolLocation>,
+    pub content: Vec<ToolContent>,
+    pub raw_input: Option<String>,
+    pub options: Vec<PermissionOption>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Ready(String),
@@ -59,14 +107,158 @@ pub enum Event {
     Thought(String),
     Plan(Vec<PlanEntry>),
     Tool(ToolUpdate),
-    Permission {
-        id: Value,
-        title: String,
-        /// Pairs of option ID and display name.
-        options: Vec<(String, String)>,
-    },
+    Permission(PermissionRequest),
     Finished(String),
     Failed(String),
+}
+
+pub(crate) struct StderrBuffer {
+    lines: VecDeque<String>,
+    bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+    open_line: bool,
+    truncated: bool,
+}
+
+impl StderrBuffer {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(DEFAULT_STDERR_MAX_LINES, DEFAULT_STDERR_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            max_lines,
+            max_bytes,
+            open_line: false,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() || self.max_lines == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let normalized: Cow<'_, str> = if chunk.contains('\r') {
+            chunk.replace("\r\n", "\n").replace('\r', "\n").into()
+        } else {
+            chunk.into()
+        };
+        let mut rest = normalized.as_ref();
+        while let Some(pos) = rest.find('\n') {
+            self.append_piece(&rest[..pos]);
+            self.open_line = false;
+            rest = &rest[pos + 1..];
+        }
+        if !rest.is_empty() {
+            self.append_piece(rest);
+            self.open_line = true;
+        }
+    }
+
+    fn append_piece(&mut self, piece: &str) {
+        if piece.len() > self.max_bytes {
+            let cut = piece.ceil_char_boundary(piece.len() - self.max_bytes);
+            let tail = &piece[cut..];
+            self.lines.clear();
+            self.bytes = tail.len();
+            self.lines.push_back(tail.to_owned());
+            self.truncated = true;
+            return;
+        }
+        if self.open_line {
+            if let Some(last) = self.lines.back_mut() {
+                last.push_str(piece);
+                self.bytes += piece.len();
+            } else {
+                self.bytes += piece.len();
+                self.lines.push_back(piece.to_owned());
+            }
+        } else {
+            self.bytes += piece.len();
+            self.lines.push_back(piece.to_owned());
+        }
+        self.enforce_limits();
+    }
+
+    fn enforce_limits(&mut self) {
+        while self.lines.len() > self.max_lines {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+                self.truncated = true;
+            }
+        }
+        while self.bytes > self.max_bytes {
+            if self.lines.len() > 1 {
+                if let Some(removed) = self.lines.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(removed.len());
+                    self.truncated = true;
+                }
+            } else if let Some(only) = self.lines.front_mut() {
+                let excess = only.len() - self.max_bytes;
+                let cut = only.ceil_char_boundary(excess);
+                only.drain(..cut);
+                self.bytes = only.len();
+                self.truncated = true;
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> String {
+        if self.lines.is_empty() {
+            return String::new();
+        }
+        let mut out = String::with_capacity(
+            self.bytes
+                + self.lines.len()
+                + usize::from(self.truncated) * STDERR_TRUNCATED_BANNER.len(),
+        );
+        if self.truncated {
+            out.push_str(STDERR_TRUNCATED_BANNER);
+        }
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(std::str::from_utf8(&pending[..valid_len]).unwrap());
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid_len + invalid_len);
+                    }
+                    None => {
+                        pending.drain(..valid_len);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub struct Client {
@@ -96,22 +288,33 @@ impl Client {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("start ACP agent {program}: {error}"))?;
         let stdin = child.stdin.take().expect("piped agent stdin");
         let stdout = child.stdout.take().expect("piped agent stdout");
+        let stderr = child.stderr.take().expect("piped agent stderr");
         let (event_sender, events) = mpsc::channel();
         let client = Self {
             connection: Arc::new(Connection {
                 session: Mutex::new(Some(session)),
                 child: Mutex::new(Some(child)),
+                stderr: Mutex::new(StderrState {
+                    buffer: StderrBuffer::new(),
+                    closed: false,
+                }),
+                stderr_done: Condvar::new(),
                 events: event_sender,
                 wake: Box::new(wake),
             }),
             events,
         };
 
+        let connection = Arc::downgrade(&client.connection);
+        thread::Builder::new()
+            .name("acp-stderr".into())
+            .spawn(move || Connection::read_stderr(connection, stderr))
+            .map_err(|error| format!("start ACP stderr reader: {error}"))?;
         let connection = Arc::downgrade(&client.connection);
         thread::Builder::new()
             .name("acp-stdout".into())
@@ -128,6 +331,11 @@ impl Client {
     /// Returns the next queued event without waiting for the agent.
     pub fn receive(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    /// Returns a bounded snapshot of stderr captured from the agent subprocess.
+    pub fn stderr(&self) -> String {
+        self.connection.stderr.lock().unwrap().buffer.snapshot()
     }
 
     pub fn prompt(&mut self, text: &str) -> Result<(), String> {
@@ -152,11 +360,18 @@ impl Drop for Client {
     }
 }
 
+struct StderrState {
+    buffer: StderrBuffer,
+    closed: bool,
+}
+
 struct Connection {
     // Serialize state changes and writes to the outgoing queue. Pipe I/O and wake callbacks
     // happen outside this lock, so neither can hold up the UI's commands.
     session: Mutex<Option<Session>>,
     child: Mutex<Option<Child>>,
+    stderr: Mutex<StderrState>,
+    stderr_done: Condvar,
     events: mpsc::Sender<Event>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -168,6 +383,77 @@ impl Connection {
     ) -> Result<(), String> {
         let mut session = self.session.lock().unwrap();
         command(session.as_mut().ok_or("ACP connection is closed")?)
+    }
+
+    fn push_stderr(&self, text: &str) {
+        self.stderr.lock().unwrap().buffer.push(text);
+    }
+
+    fn finish_stderr(&self) {
+        let mut state = self.stderr.lock().unwrap();
+        state.closed = true;
+        self.stderr_done.notify_all();
+    }
+
+    fn wait_stderr(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.stderr.lock().unwrap();
+        while !state.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = self.stderr_done.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn wait_child_exit_briefly(&self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = {
+                let mut guard = self.child.lock().unwrap();
+                guard
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten())
+            };
+            if status.is_some() || Instant::now() >= deadline {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn read_stderr(connection: Weak<Self>, mut stderr: ChildStderr) {
+        let mut chunk = [0u8; 4096];
+        let mut pending_utf8 = Vec::new();
+        loop {
+            let read = stderr.read(&mut chunk);
+            let Some(connection) = connection.upgrade() else {
+                break;
+            };
+            match read {
+                Ok(0) | Err(_) => {
+                    if !pending_utf8.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending_utf8);
+                        connection.push_stderr(&tail);
+                        pending_utf8.clear();
+                    }
+                    connection.finish_stderr();
+                    break;
+                }
+                Ok(n) => {
+                    pending_utf8.extend_from_slice(&chunk[..n]);
+                    let text = drain_valid_utf8(&mut pending_utf8);
+                    if !text.is_empty() {
+                        connection.push_stderr(&text);
+                    }
+                }
+            }
+        }
     }
 
     fn read(connection: Weak<Self>, stdout: ChildStdout) {
@@ -182,12 +468,8 @@ impl Connection {
             };
             match read {
                 Ok(0) => {
-                    let status = connection
-                        .child
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .and_then(|child| child.try_wait().ok().flatten());
+                    connection.wait_stderr(Duration::from_millis(150));
+                    let status = connection.wait_child_exit_briefly(Duration::from_millis(50));
                     let message = match status {
                         Some(status) => format!("ACP agent exited ({status})"),
                         None => "ACP agent closed stdout".into(),
@@ -228,13 +510,14 @@ impl Connection {
                 false
             }
         };
-        let wake = !events.is_empty();
-        for event in events {
-            let _ = self.events.send(event);
-        }
         drop(state);
         if !connected {
             self.reap();
+            self.wait_stderr(Duration::from_millis(100));
+        }
+        let wake = !events.is_empty();
+        for event in events {
+            let _ = self.events.send(event);
         }
         if wake {
             (self.wake)();
@@ -258,9 +541,10 @@ impl Connection {
     fn fail(&self, error: String) {
         let mut state = self.session.lock().unwrap();
         if state.take().is_some() {
-            let _ = self.events.send(Event::Failed(error));
             drop(state);
             self.reap();
+            self.wait_stderr(Duration::from_millis(100));
+            let _ = self.events.send(Event::Failed(error));
             (self.wake)();
         }
     }

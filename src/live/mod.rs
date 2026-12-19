@@ -11,7 +11,7 @@ use crate::{
         project_name_from_path, validate_new_project_dir,
     },
 };
-use rune::{TextEdit, Tx, Waker};
+use rune::{Key, KeyEvent, Mods, TextEdit, Tx, Waker};
 use runestone::shell::{Action, Overlay, Shell};
 use std::{
     cmp::Reverse,
@@ -36,9 +36,9 @@ enum MenuTarget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProjectAttention {
-    Disconnected = 1,
-    Unread = 2,
-    Running = 3,
+    Unread = 1,
+    Running = 2,
+    Disconnected = 3,
     NeedsPermission = 4,
 }
 
@@ -289,7 +289,7 @@ impl App {
                     Some(ProjectAttention::Running)
                 } else if c.unread {
                     Some(ProjectAttention::Unread)
-                } else if matches!(c.session.phase, Phase::Disconnected(_)) {
+                } else if matches!(c.session.phase, Phase::Disconnected { .. }) {
                     Some(ProjectAttention::Disconnected)
                 } else {
                     None
@@ -555,6 +555,7 @@ impl App {
                     discarded_ids.push(conv.id);
                 } else {
                     conv.session.stop();
+                    conv.project();
                 }
             }
         }
@@ -683,7 +684,69 @@ impl App {
                     w()
                 }
             });
+            conv.stderr_expanded = false;
+            conv.project();
         }
+    }
+
+    fn disconnect(&mut self, conv_id: usize) {
+        self.error = None;
+        if let Some(conv) = self.find_session_mut(conv_id) {
+            conv.session.stop();
+            if let Some(prompt) = conv.session.take_failed_prompt()
+                && conv.draft.text.trim().is_empty()
+            {
+                conv.draft = TextEdit::new(&prompt);
+            }
+            conv.stderr_expanded = false;
+            conv.project();
+        }
+    }
+
+    fn answer_permission(&mut self, conv_id: usize, id: serde_json::Value, option: Option<&str>) {
+        if let Some(conv) = self.find_session_mut(conv_id) {
+            let err = conv.session.answer(id, option).err();
+            conv.project();
+            self.error = err;
+        }
+    }
+
+    fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if runestone::shell::on_key(self, ev, tx) {
+            return true;
+        }
+        if self.shell.overlays.active().is_some() || ev.mods != Mods::default() {
+            return false;
+        }
+        if tx.focused() == Some("draft") {
+            return false;
+        }
+        let Some(conv_id) = self.active_session_id() else {
+            return false;
+        };
+        let Some((req_id, option_id)) = self
+            .find_session(conv_id)
+            .and_then(|c| c.session.requests.front())
+            .and_then(|req| match &ev.key {
+                Key::Escape => Some((req.id.clone(), None)),
+                Key::Text(s) if s.len() == 1 => {
+                    let digit = s.as_bytes()[0];
+                    if (b'1'..=b'9').contains(&digit) {
+                        let idx = (digit - b'1') as usize;
+                        req.options
+                            .get(idx)
+                            .map(|opt| (req.id.clone(), Some(opt.id.clone())))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        self.answer_permission(conv_id, req_id, option_id.as_deref());
+        true
     }
 
     fn poll(&mut self, _: f64, _: &mut Tx) -> bool {
@@ -813,12 +876,21 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        for conv in &mut self.sessions {
+            conv.session.shutdown();
+        }
+    }
+}
+
 fn spec() -> rune::AppSpec<App> {
     let mut spec =
         runestone::shell::spec("Rustoco", (1160., 800.), &rune_adwaita::theme(), App::new);
     spec.min_size = Some((800., 540.));
     spec.setup = Some(|s, w| s.waker = Some(w));
     spec.poll = Some(App::poll);
+    spec.on_key = Some(App::on_key);
     spec
 }
 

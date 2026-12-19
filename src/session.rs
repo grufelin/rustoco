@@ -1,5 +1,6 @@
 //! Live state is scoped to one agent process. Restoring a file never starts it.
 use crate::acp::{self, Client, Event};
+pub use crate::acp::{PermissionOptionKind, PermissionRequest as Permission};
 use crate::storage::{
     Agent, History, Message, PlanEntry, Store, ToolContent, ToolLocation, derive_title, now_millis,
     write_json,
@@ -17,7 +18,16 @@ pub enum Phase {
     Ready,
     Running,
     Stopping,
-    Disconnected(String),
+    Disconnected { error: String, stderr: String },
+}
+
+impl Phase {
+    pub fn disconnected(error: impl Into<String>) -> Self {
+        Self::Disconnected {
+            error: error.into(),
+            stderr: String::new(),
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +36,6 @@ pub struct PollOutcome {
     pub completed_turn: bool,
     pub failed: bool,
     pub permission_requested: bool,
-}
-
-pub struct Permission {
-    pub id: Value,
-    pub title: String,
-    pub options: Vec<(String, String)>,
 }
 
 pub struct Session {
@@ -213,8 +217,7 @@ impl Session {
         }
         if agent.name != self.history.agent {
             self.failed_prompt = self.pending_prompt.take();
-            self.phase =
-                Phase::Disconnected("Agent configuration does not match this session".into());
+            self.phase = Phase::disconnected("Agent configuration does not match this session");
             return;
         }
         match Client::spawn(
@@ -230,7 +233,7 @@ impl Session {
             }
             Err(error) => {
                 self.failed_prompt = self.pending_prompt.take();
-                self.phase = Phase::Disconnected(error);
+                self.phase = Phase::disconnected(error);
             }
         }
     }
@@ -253,11 +256,28 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        let pending = self.pending_prompt.take();
+        if pending.is_some() {
+            self.failed_prompt = pending;
+        }
+        if self.path.is_some() && self.client.is_some() {
+            let mut outcome = PollOutcome::default();
+            while let Some(event) = self.client.as_ref().and_then(Client::receive) {
+                if matches!(event, Event::Failed(_) | Event::Permission(_)) {
+                    continue;
+                }
+                self.apply(event, &mut outcome);
+            }
+        }
         let should_save = (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
             && self.path.is_some();
+        if self.phase == Phase::Running
+            && let Some(client) = self.client.as_mut()
+        {
+            let _ = client.cancel();
+        }
         self.client = None;
         self.requests.clear();
-        self.pending_prompt = None;
         self.turn_started = None;
         if should_save {
             self.save();
@@ -267,6 +287,32 @@ impl Session {
         } else {
             Phase::Draft
         };
+    }
+
+    pub fn shutdown(&mut self) {
+        self.pending_prompt = None;
+        if self.path.is_some() && self.client.is_some() {
+            let mut outcome = PollOutcome::default();
+            while let Some(event) = self.client.as_ref().and_then(Client::receive) {
+                if matches!(event, Event::Failed(_) | Event::Permission(_)) {
+                    continue;
+                }
+                self.apply(event, &mut outcome);
+            }
+        }
+        let should_save = (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
+            && self.path.is_some();
+        if self.phase == Phase::Running
+            && let Some(client) = self.client.as_mut()
+        {
+            let _ = client.cancel();
+        }
+        self.client = None;
+        self.requests.clear();
+        self.turn_started = None;
+        if should_save {
+            self.save();
+        }
     }
 
     pub fn stop_and_delete(&mut self, store: &Store) -> Result<(), String> {
@@ -336,7 +382,7 @@ impl Session {
             outcome.changed = true;
             checkpoint |= matches!(
                 event,
-                Event::Ready(_) | Event::Finished(_) | Event::Failed(_) | Event::Permission { .. }
+                Event::Ready(_) | Event::Finished(_) | Event::Failed(_) | Event::Permission(_)
             );
             self.apply(event, &mut outcome);
         }
@@ -371,22 +417,26 @@ impl Session {
                 if let Some(prompt) = self.pending_prompt.take()
                     && let Err(error) = self.prompt(&prompt)
                 {
+                    let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
+                    self.client = None;
                     self.failed_prompt = Some(prompt);
-                    self.phase = Phase::Disconnected(error);
+                    self.phase = Phase::Disconnected { error, stderr };
                     outcome.failed = true;
                 }
             }
             Event::Failed(error) => {
+                let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
                 self.requests.clear();
                 self.client = None;
                 self.turn_started = None;
                 self.failed_prompt = self.pending_prompt.take();
-                self.phase = Phase::Disconnected(error);
+                self.phase = Phase::Disconnected { error, stderr };
                 outcome.failed = true;
             }
-            Event::Permission { id, title, options } => {
+            Event::Permission(mut request) => {
                 if self.phase == Phase::Running {
-                    self.requests.push_back(Permission { id, title, options });
+                    self.enrich_permission_from_turn(&mut request);
+                    self.requests.push_back(request);
                     self.history.updated_at = now_millis();
                     outcome.permission_requested = true;
                 }
@@ -580,13 +630,69 @@ fn default_tool_title(kind: Option<&str>) -> String {
     }
 }
 
+impl Session {
+    fn enrich_permission_from_turn(&self, request: &mut Permission) {
+        let fallback_title = format!("Permission for {}", request.tool_call_id);
+        let matching_tool = self
+            .history
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| !matches!(m, Message::User(_) | Message::TurnEnd { .. }))
+            .find(|m| matches!(m, Message::Tool { id, .. } if *id == request.tool_call_id));
+        let Some(Message::Tool {
+            title,
+            kind,
+            locations,
+            content,
+            raw_input,
+            ..
+        }) = matching_tool
+        else {
+            return;
+        };
+        if request.title == fallback_title && !title.is_empty() {
+            request.title = title.clone();
+        }
+        if request.kind.is_none() {
+            request.kind = kind.clone();
+        }
+        if request.locations.is_empty() && !locations.is_empty() {
+            request.locations = locations
+                .iter()
+                .map(|loc| acp::ToolLocation {
+                    path: loc.path.clone(),
+                    line: loc.line,
+                })
+                .collect();
+        }
+        if request.content.is_empty() && !content.is_empty() {
+            request.content = content
+                .iter()
+                .map(|item| match item {
+                    ToolContent::Text { text } => acp::ToolContent::Text(text.clone()),
+                    ToolContent::Diff {
+                        path,
+                        old_text,
+                        new_text,
+                    } => acp::ToolContent::Diff {
+                        path: path.clone(),
+                        old_text: old_text.clone(),
+                        new_text: new_text.clone(),
+                    },
+                    ToolContent::Terminal { id } => acp::ToolContent::Terminal(id.clone()),
+                })
+                .collect();
+        }
+        if request.raw_input.is_none() {
+            request.raw_input = raw_input.clone();
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        if (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
-            && self.path.is_some()
-        {
-            self.save()
-        }
+        self.shutdown();
     }
 }
 
@@ -614,11 +720,16 @@ fn interleaved_turns_and_permissions_stay_with_their_session() {
     let mut out = PollOutcome::default();
     a.apply(Event::Text("fir".into()), &mut out);
     b.apply(
-        Event::Permission {
+        Event::Permission(Permission {
             id: 1.into(),
+            tool_call_id: "call-1".into(),
             title: "Review".into(),
+            kind: None,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
             options: vec![],
-        },
+        }),
         &mut out,
     );
     assert!(out.permission_requested);
@@ -850,4 +961,141 @@ fn plan_replacement_partial_tool_patches_and_drop_persistence() {
     drop(session);
     let restored = store.histories().unwrap().pop().unwrap().1.unwrap();
     assert_eq!(restored.messages, expected);
+}
+
+#[test]
+fn explicit_disconnect_clears_permissions_reaps_child_and_preserves_history() {
+    use std::path::Path;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    // Script emits its own PID as remote sessionId, streams a partial answer and permission request,
+    // then waits until reaped.
+    let script = concat!(
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n';"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"%s"}}\n' "$$";"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"In-flight reply"}}}}\n' "$$";"#,
+        r#"printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"cmd-1","title":"Run build","kind":"execute","rawInput":{"command":"cargo build"}},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}}\n' "$$";"#,
+        "sleep 30",
+    );
+    let agent = Agent {
+        name: "Scripted".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+    };
+    let mut session =
+        Session::create(&store, &agent, dir.path().into(), "Disconnect".into()).unwrap();
+    session.connect(&agent, || {});
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase != Phase::Ready {
+        session.poll();
+        assert!(Instant::now() < deadline, "timed out waiting for Ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = session.history.remote.clone().expect("remote pid");
+    let proc_path = Path::new("/proc").join(&pid);
+    assert!(proc_path.exists(), "child process should be running");
+
+    session.prompt("Start work").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.requests.is_empty() {
+        session.poll();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for permission"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.requests.len(), 1);
+    assert_eq!(session.requests[0].kind.as_deref(), Some("execute"));
+
+    // Explicit disconnect clears pending permissions, reaps subprocess, preserves history,
+    // and transitions back to Saved.
+    session.stop();
+    assert_eq!(session.phase, Phase::Saved);
+    assert!(session.requests.is_empty());
+    assert!(!proc_path.exists(), "child process must be reaped on stop");
+    assert_eq!(session.history.remote.as_deref(), Some(pid.as_str()));
+    assert!(
+        session
+            .history
+            .messages
+            .contains(&Message::Assistant("In-flight reply".into()))
+    );
+
+    // Persisted file has history and never persists pending permissions.
+    let restored = store.histories().unwrap().pop().unwrap().1.unwrap();
+    assert_eq!(restored.messages, session.history.messages);
+    assert_eq!(restored.remote.as_deref(), Some(pid.as_str()));
+}
+
+#[test]
+fn permission_enriches_missing_context_from_turn_and_drop_reaps_and_saves() {
+    use std::path::Path;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let script = concat!(
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n';"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"%s"}}\n' "$$";"#,
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"t-1","title":"Run cargo test","kind":"execute","locations":[{"path":"Cargo.toml","line":1}],"rawInput":{"command":"cargo test"}}}}\n' "$$";"#,
+        r#"printf '{"jsonrpc":"2.0","id":"p-1","method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"t-1"},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}}\n' "$$";"#,
+        r#"printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checkpointed before drop"}}}}\n' "$$";"#,
+        "sleep 30",
+    );
+    let agent = Agent {
+        name: "Scripted".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+    };
+    let mut session =
+        Session::create(&store, &agent, dir.path().into(), "Shutdown".into()).unwrap();
+    session.connect(&agent, || {});
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase != Phase::Ready {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = session.history.remote.clone().expect("remote pid");
+    let proc_path = Path::new("/proc").join(&pid);
+    assert!(proc_path.exists());
+
+    session.prompt("Check").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.requests.is_empty() {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Minimal permission request inherited rich title, kind, location, and raw_input from tool_call.
+    let req = session.requests.front().unwrap();
+    assert_eq!(req.title, "Run cargo test");
+    assert_eq!(req.kind.as_deref(), Some("execute"));
+    assert_eq!(req.locations.len(), 1);
+    assert_eq!(req.locations[0].path, "Cargo.toml");
+    assert!(req.raw_input.as_deref().unwrap().contains("cargo test"));
+
+    // Give the last chunk a brief moment to arrive in the channel, then drop without calling poll().
+    std::thread::sleep(Duration::from_millis(50));
+    drop(session);
+
+    assert!(!proc_path.exists(), "child process must be reaped on drop");
+    let restored = store.histories().unwrap().pop().unwrap().1.unwrap();
+    assert!(
+        restored
+            .messages
+            .contains(&Message::Assistant("Checkpointed before drop".into()))
+    );
 }

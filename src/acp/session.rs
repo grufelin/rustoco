@@ -3,7 +3,10 @@ use std::sync::mpsc::Sender;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Event, PlanEntry, ToolContent, ToolLocation, ToolUpdate};
+use super::{
+    Event, PermissionOption, PermissionOptionKind, PermissionRequest, PlanEntry, ToolContent,
+    ToolLocation, ToolUpdate,
+};
 
 pub(super) struct Session {
     rpc: Rpc,
@@ -268,7 +271,7 @@ impl Session {
                 .rpc
                 .error(id, -32601, &format!("Method not supported: {method}"));
         }
-        let Ok(permission) = Permission::deserialize(params) else {
+        let Some(parsed) = decode_permission_params(id, params) else {
             return self
                 .rpc
                 .error(id, -32602, "Invalid permission request parameters");
@@ -282,7 +285,7 @@ impl Session {
                 .rpc
                 .error(id, -32602, "No active prompt for permission request");
         };
-        if *session_id != permission.session_id {
+        if *session_id != parsed.session_id {
             return self
                 .rpc
                 .error(id, -32602, "Unknown session for permission request");
@@ -290,24 +293,16 @@ impl Session {
         if turn.cancelling {
             return self.rpc.permission(id, None);
         }
-        let title = permission
-            .tool_call
-            .title
-            .unwrap_or_else(|| format!("Permission for {}", permission.tool_call.tool_call_id));
-        let options: Vec<_> = permission
-            .options
-            .into_iter()
-            .map(|option| (option.option_id, option.name))
-            .collect();
         turn.permissions.push(PendingPermission {
             id: id.clone(),
-            option_ids: options.iter().map(|(id, _)| id.clone()).collect(),
+            option_ids: parsed
+                .request
+                .options
+                .iter()
+                .map(|opt| opt.id.clone())
+                .collect(),
         });
-        events.push(Event::Permission {
-            id: id.clone(),
-            title,
-            options,
-        });
+        events.push(Event::Permission(parsed.request));
         Ok(())
     }
 
@@ -395,24 +390,66 @@ fn rpc_result<'a>(message: &'a Value, method: &str) -> Result<&'a Value, String>
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Permission {
+struct PermissionWire {
     session_id: String,
-    tool_call: PermissionTool,
-    options: Vec<PermissionOption>,
+    tool_call: Value,
+    options: Vec<PermissionOptionWire>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PermissionTool {
-    tool_call_id: String,
-    title: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PermissionOption {
+struct PermissionOptionWire {
     option_id: String,
     name: String,
+    #[serde(default)]
+    kind: Option<Value>,
+}
+
+pub(super) struct DecodedPermission {
+    pub(super) session_id: String,
+    pub(super) request: PermissionRequest,
+}
+
+pub(super) fn decode_permission_params(id: &Value, params: &Value) -> Option<DecodedPermission> {
+    let wire = PermissionWire::deserialize(params).ok()?;
+    let tool = wire.tool_call.as_object()?;
+    let tool_call_id = tool.get("toolCallId")?.as_str()?.to_owned();
+    let title = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Permission for {tool_call_id}"));
+    let kind = tool
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let locations = tool_locations(&wire.tool_call).unwrap_or_default();
+    let content = tool_content(&wire.tool_call).unwrap_or_default();
+    let raw_input = raw_field(&wire.tool_call, "rawInput");
+    let options = wire
+        .options
+        .into_iter()
+        .map(|option| PermissionOption {
+            id: option.option_id,
+            name: option.name,
+            kind: PermissionOptionKind::from_wire(option.kind.as_ref().and_then(Value::as_str)),
+        })
+        .collect();
+    Some(DecodedPermission {
+        session_id: wire.session_id,
+        request: PermissionRequest {
+            id: id.clone(),
+            tool_call_id,
+            title,
+            kind,
+            locations,
+            content,
+            raw_input,
+            options,
+        },
+    })
 }
 
 pub(super) fn update_event(update: &Value) -> Option<Event> {

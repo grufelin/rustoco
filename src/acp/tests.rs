@@ -43,9 +43,12 @@ fn event(client: &Client, wakes: &mpsc::Receiver<()>) -> Event {
         if let Some(event) = client.receive() {
             return event;
         }
-        wakes
+        if wakes
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("missing ACP event");
+            .is_err()
+        {
+            panic!("missing ACP event; stderr={:?}", client.stderr());
+        }
     }
 }
 
@@ -85,20 +88,29 @@ fn prompt_permission_and_cancellation_over_stdio() {
             exit_code: None,
         })
     );
-    let Event::Permission { id, title, options } = event(&client, &wakes) else {
+    let Event::Permission(request) = event(&client, &wakes) else {
         panic!("missing permission request");
     };
+    let id = request.id;
     assert!(id.is_i64());
-    assert_eq!(title, "Change file");
-    assert_eq!(options, vec![("allow".into(), "Allow once".into())]);
+    assert_eq!(request.tool_call_id, "edit");
+    assert_eq!(request.title, "Change file");
+    assert_eq!(
+        request.options,
+        vec![PermissionOption {
+            id: "allow".into(),
+            name: "Allow once".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        }]
+    );
     assert!(client.answer(json!(id.to_string()), Some("allow")).is_err());
     assert!(client.answer(id.clone(), Some("invented")).is_err());
     client.answer(id.clone(), Some("allow")).unwrap();
     assert!(client.answer(id, None).is_err());
 
-    assert!(matches!(event(&client, &wakes), Event::Permission { id, .. } if id == "dismiss"));
+    assert!(matches!(event(&client, &wakes), Event::Permission(req) if req.id == "dismiss"));
     client.answer(json!("dismiss"), None).unwrap();
-    assert!(matches!(event(&client, &wakes), Event::Permission { id, .. } if id == "pending"));
+    assert!(matches!(event(&client, &wakes), Event::Permission(req) if req.id == "pending"));
     client.cancel().unwrap();
     client.cancel().unwrap();
     assert!(client.answer(json!("pending"), Some("allow")).is_err());
@@ -558,5 +570,247 @@ fn decodes_rich_tool_calls_diffs_partial_patches_and_ignores_unknowns() {
             raw_output: None,
             exit_code: None,
         }))
+    );
+}
+
+#[test]
+fn decodes_permission_option_kinds_and_rich_tool_context() {
+    let decoded = session::decode_permission_params(
+        &json!("perm-42"),
+        &json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "call-edit",
+                "title": "Edit src/main.rs",
+                "kind": "edit",
+                "locations": [
+                    { "path": "src/main.rs", "line": 24 },
+                    { "path": "Cargo.toml" }
+                ],
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "src/main.rs",
+                        "oldText": "fn main() {}\n",
+                        "newText": "fn main() { println!(\"ok\"); }\n"
+                    },
+                    { "type": "content", "content": { "type": "text", "text": "Touches 1 file" } }
+                ],
+                "rawInput": { "path": "src/main.rs" }
+            },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "allow-all", "name": "Allow always", "kind": "allow_always" },
+                { "optionId": "deny-1", "name": "Reject once", "kind": "reject_once" },
+                { "optionId": "deny-all", "name": "Reject always", "kind": "reject_always" },
+                { "optionId": "custom", "name": "Ask later", "kind": "custom_policy" },
+                { "optionId": "bare", "name": "Fallback" }
+            ]
+        }),
+    )
+    .expect("valid permission params");
+
+    assert_eq!(decoded.session_id, "sess-1");
+    assert_eq!(decoded.request.id, json!("perm-42"));
+    assert_eq!(decoded.request.tool_call_id, "call-edit");
+    assert_eq!(decoded.request.title, "Edit src/main.rs");
+    assert_eq!(decoded.request.kind.as_deref(), Some("edit"));
+    assert_eq!(
+        decoded.request.locations,
+        vec![
+            ToolLocation {
+                path: "src/main.rs".into(),
+                line: Some(24),
+            },
+            ToolLocation {
+                path: "Cargo.toml".into(),
+                line: None,
+            },
+        ]
+    );
+    assert_eq!(
+        decoded.request.content,
+        vec![
+            ToolContent::Diff {
+                path: "src/main.rs".into(),
+                old_text: Some("fn main() {}\n".into()),
+                new_text: "fn main() { println!(\"ok\"); }\n".into(),
+            },
+            ToolContent::Text("Touches 1 file".into()),
+        ]
+    );
+    assert_eq!(
+        decoded.request.raw_input.as_deref(),
+        Some("{\n  \"path\": \"src/main.rs\"\n}")
+    );
+    assert_eq!(
+        decoded.request.options,
+        vec![
+            PermissionOption {
+                id: "allow-1".into(),
+                name: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                id: "allow-all".into(),
+                name: "Allow always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                id: "deny-1".into(),
+                name: "Reject once".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+            PermissionOption {
+                id: "deny-all".into(),
+                name: "Reject always".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+            PermissionOption {
+                id: "custom".into(),
+                name: "Ask later".into(),
+                kind: PermissionOptionKind::Other("custom_policy".into()),
+            },
+            PermissionOption {
+                id: "bare".into(),
+                name: "Fallback".into(),
+                kind: PermissionOptionKind::Other(String::new()),
+            },
+        ]
+    );
+
+    // Missing title falls back cleanly to toolCallId.
+    let minimal = session::decode_permission_params(
+        &json!(7),
+        &json!({
+            "sessionId": "sess-1",
+            "toolCall": { "toolCallId": "tool-9" },
+            "options": []
+        }),
+    )
+    .expect("minimal permission params");
+    assert_eq!(minimal.request.title, "Permission for tool-9");
+    assert_eq!(minimal.request.kind, None);
+    assert!(minimal.request.locations.is_empty());
+    assert!(minimal.request.content.is_empty());
+}
+
+#[test]
+fn stderr_buffer_caps_lines_bytes_and_preserves_utf8_boundaries() {
+    // Line cap drops oldest lines and marks truncation.
+    let mut lines = StderrBuffer::with_limits(2, 1024);
+    lines.push("first\r\nsecond\nthird\n");
+    assert_eq!(
+        lines.snapshot(),
+        format!("{STDERR_TRUNCATED_BANNER}second\nthird")
+    );
+
+    // Byte cap drops oldest lines when total size exceeds limit.
+    let mut bytes = StderrBuffer::with_limits(10, 10);
+    bytes.push("12345\n67890\nabc\n");
+    assert_eq!(
+        bytes.snapshot(),
+        format!("{STDERR_TRUNCATED_BANNER}67890\nabc")
+    );
+
+    // Single huge line without newlines is tail-truncated on a valid UTF-8 boundary.
+    let mut huge = StderrBuffer::with_limits(10, 8);
+    huge.push("αβγδεζηθ");
+    let snap = huge.snapshot();
+    assert!(snap.starts_with(STDERR_TRUNCATED_BANNER));
+    let tail = snap.strip_prefix(STDERR_TRUNCATED_BANNER).unwrap();
+    assert!(tail.len() <= 8);
+    assert_eq!(tail, "εζηθ");
+
+    // Incremental chunks split across reads assemble cleanly without extra newlines.
+    let mut chunks = StderrBuffer::with_limits(5, 1024);
+    chunks.push("par");
+    chunks.push("tial\nnext");
+    assert_eq!(chunks.snapshot(), "partial\nnext");
+
+    // Split multi-byte UTF-8 sequence across read chunks decodes intact.
+    let mut pending = vec![0xE2, 0x9C]; // first 2 bytes of '✓' (E2 9C 93)
+    assert_eq!(drain_valid_utf8(&mut pending), "");
+    pending.push(0x93);
+    assert_eq!(drain_valid_utf8(&mut pending), "✓");
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn captures_stderr_on_crash_resume_failure_and_noisy_output_without_deadlock() {
+    // 1. Child writes stderr and exits with non-zero code before completing handshake.
+    let (wake, wakes) = mpsc::channel();
+    let args = vec![
+        "-c".into(),
+        "echo 'fatal: missing API key' >&2; echo 'hint: run login' >&2; exit 2".into(),
+    ];
+    let client = Client::spawn("/bin/sh", &args, Path::new("/tmp"), None, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    let failed = event(&client, &wakes);
+    assert!(
+        matches!(&failed, Event::Failed(msg) if msg.contains("ACP agent exited")),
+        "expected exit failure, got {failed:?}"
+    );
+    let captured = client.stderr();
+    assert!(
+        captured.contains("fatal: missing API key") && captured.contains("hint: run login"),
+        "expected stderr diagnostics, got {captured:?}"
+    );
+
+    // 2. Child writes stderr and returns a session/resume JSON-RPC error.
+    let (wake, wakes) = mpsc::channel();
+    let resume_script = concat!(
+        "read _;",
+        r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n';"#,
+        "read _;",
+        "echo 'store error: unknown session id' >&2;",
+        r#"printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Session not found"}}\n';"#,
+    );
+    let args = vec!["-c".into(), resume_script.into()];
+    let client = Client::spawn(
+        "/bin/sh",
+        &args,
+        Path::new("/tmp"),
+        Some("old-sess"),
+        move || {
+            let _ = wake.send(());
+        },
+    )
+    .unwrap();
+    let failed = event(&client, &wakes);
+    assert!(
+        matches!(&failed, Event::Failed(msg) if msg.contains("Session not found")),
+        "expected resume error, got {failed:?}"
+    );
+    assert!(
+        client.stderr().contains("store error: unknown session id"),
+        "expected stderr from failed resume, got {:?}",
+        client.stderr()
+    );
+
+    // 3. Noisy child writes >128 KiB to stderr (exceeding OS pipe buffer and ring buffer cap)
+    // without deadlocking, caps output, and reaps cleanly on drop.
+    let (wake, wakes) = mpsc::channel();
+    let noisy_script = concat!(
+        "i=0; while [ $i -lt 3000 ]; do printf 'noise-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; i=$((i+1)); done;",
+        "echo 'FINAL-STDERR-MARKER' >&2;",
+        "exit 1",
+    );
+    let args = vec!["-c".into(), noisy_script.into()];
+    let client = Client::spawn("/bin/sh", &args, Path::new("/tmp"), None, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    let failed = event(&client, &wakes);
+    assert!(matches!(failed, Event::Failed(_)));
+    let captured = client.stderr();
+    assert!(captured.starts_with(STDERR_TRUNCATED_BANNER));
+    assert!(captured.contains("FINAL-STDERR-MARKER"));
+    assert!(
+        captured.len() <= DEFAULT_STDERR_MAX_BYTES + DEFAULT_STDERR_MAX_LINES + 128,
+        "stderr snapshot exceeded bound: {} bytes",
+        captured.len()
     );
 }
