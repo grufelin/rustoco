@@ -359,6 +359,8 @@ fn session_restores_history_without_duplicating_agent_replay() {
         agent: "Test".into(),
         remote: Some("previous".into()),
         messages: vec![Message::Assistant("existing history".into())],
+        auto_title: false,
+        updated_at: 0,
     };
     let path = store.create(&history).unwrap();
     let mut session = Session::restore(path, history);

@@ -6,31 +6,49 @@ use runestone::{
 };
 use std::{collections::HashSet, rc::Rc};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionStatus {
+    NeedsPermission,
+    Running,
+    Connecting,
+    Ready,
+    Unread,
+    Disconnected,
+    Draft,
+    Saved,
+}
+
 pub(super) struct Conversation {
+    pub id: usize,
     pub session: Session,
     pub draft: TextEdit,
     pub transcript: Rc<Transcript>,
     pub rows: Vec<Row>,
+    pub unread: bool,
     open: HashSet<u64>,
 }
 
 impl Conversation {
-    pub fn new(index: usize, session: Session) -> Self {
+    pub fn new(id: usize, session: Session) -> Self {
         let mut result = Self {
+            id,
             session,
             draft: TextEdit::default(),
-            transcript: Transcript::new(index as u64 + 1),
+            transcript: Transcript::new(id as u64 + 1),
             rows: vec![],
+            unread: false,
             open: HashSet::new(),
         };
         result.project();
         result
     }
+
     pub fn status(&self) -> &'static str {
         if !self.session.requests.is_empty() {
             return "Needs permission";
         }
         match self.session.phase {
+            Phase::Draft => "Draft",
             Phase::Saved => "Saved",
             Phase::Connecting => "Connecting…",
             Phase::Ready => "Ready",
@@ -39,6 +57,49 @@ impl Conversation {
             Phase::Disconnected(_) => "Disconnected",
         }
     }
+
+    pub fn sidebar_status(&self) -> &'static str {
+        match self.status_kind() {
+            SessionStatus::NeedsPermission => "Needs permission",
+            SessionStatus::Running => match self.session.phase {
+                Phase::Stopping => "Stopping…",
+                _ => "Running",
+            },
+            SessionStatus::Connecting => "Connecting…",
+            SessionStatus::Unread => "Completed",
+            SessionStatus::Ready => "Ready",
+            SessionStatus::Disconnected => "Disconnected",
+            SessionStatus::Draft => "Draft",
+            SessionStatus::Saved => "Saved",
+        }
+    }
+
+    pub fn status_kind(&self) -> SessionStatus {
+        if !self.session.requests.is_empty() {
+            return SessionStatus::NeedsPermission;
+        }
+        match self.session.phase {
+            Phase::Draft => SessionStatus::Draft,
+            Phase::Connecting => SessionStatus::Connecting,
+            Phase::Running | Phase::Stopping => SessionStatus::Running,
+            Phase::Disconnected(_) => SessionStatus::Disconnected,
+            Phase::Ready => {
+                if self.unread {
+                    SessionStatus::Unread
+                } else {
+                    SessionStatus::Ready
+                }
+            }
+            Phase::Saved => {
+                if self.unread {
+                    SessionStatus::Unread
+                } else {
+                    SessionStatus::Saved
+                }
+            }
+        }
+    }
+
     pub fn toggle(&mut self, id: u64, open: bool) {
         if open {
             self.open.insert(id);
@@ -47,6 +108,7 @@ impl Conversation {
         }
         self.project();
     }
+
     pub fn project(&mut self) {
         let messages = &self.session.history.messages;
         self.rows.clear();
@@ -128,6 +190,7 @@ impl Conversation {
         }
     }
 }
+
 fn tool_status(m: &Message) -> Status {
     let Message::Tool { status, .. } = m else {
         unreachable!()

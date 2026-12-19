@@ -1,11 +1,17 @@
-use super::{Action, App, Page, Phase, Shell, Tx};
-use rune::{Cx, El, ScrollSpec, col, row, text};
+use super::{
+    Action, App, MenuTarget, Page, Phase, ProjectAttention, Shell, Tx, icons,
+    transcript::{Conversation, SessionStatus},
+};
+use crate::storage::normalize_path;
+use rune::{Cx, El, Key, KeyEvent, Mods, ScrollSpec, col, el, icon, row, text};
+use rune_adwaita::icons as adw_icons;
 use rune_kit_core::{
-    Button, ButtonVariant, Kit, KitCx, KitEnv, Markdown, MarkdownStyle, scroll_bar,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, KitCx, KitEnv, Loader,
+    Markdown, MarkdownStyle, Placement, TextInput, scroll_bar,
 };
 use runestone::{
     composer::Composer,
-    shell::{Desktop, Panes, scroll_edges},
+    shell::{Desktop, Panes, Popup, scroll_edges},
     theme::WindowTheme,
     transcript::plain_text,
 };
@@ -28,8 +34,9 @@ impl Desktop for App {
             main = main.child(plain_text(error, &k).key("error").padding(14.));
         }
         let body = match self.page {
-            Page::Session(i) => self.conversation(i, &k, style, &KitEnv::of(cx)),
-            _ => self.form(&k),
+            Page::Session(id) => self.conversation(id, &k, style, &KitEnv::of(cx)),
+            Page::Settings => self.settings_view(&k),
+            Page::Empty => self.empty_state(&k),
         };
         Panes {
             sidebar: self.sidebar(&panel, style),
@@ -39,59 +46,293 @@ impl Desktop for App {
             secondary: None,
         }
     }
+
+    fn popover(&self, id: &str, cx: &mut Cx<Self>) -> Popup {
+        let k = cx.kit();
+        match id {
+            "project-menu" => self.project_menu_popover(&k),
+            "session-menu" => self.session_menu_popover(&k),
+            _ => el().into(),
+        }
+    }
+
+    fn dialog(&self, id: &str, cx: &mut Cx<Self>) -> El {
+        let k = cx.kit();
+        match id {
+            "add-project" => self.add_project_dialog(&k),
+            "rename-session" => self.rename_session_dialog(&k),
+            "delete-session" => self.delete_session_dialog(&k),
+            "remove-project" => self.remove_project_dialog(&k),
+            _ => el(),
+        }
+    }
 }
 
 impl App {
     fn sidebar(&self, k: &Kit, style: &WindowTheme) -> El {
-        let mut list = col().key("sessions").gap(5.).scroll(ScrollSpec {
+        let orphans = self.orphan_sessions();
+        let mut list = col().key("sessions").gap(6.).scroll(ScrollSpec {
             stick_bottom: false,
         });
-        for (index, c) in self.sessions.iter().enumerate().rev() {
-            let selected = self.page == Page::Session(index);
-            let title = c.session.history.title.clone();
-            let status = format!("{} · {}", c.session.history.agent, c.status());
-            let small = k.ty.small;
-            let muted = if c.session.requests.is_empty() {
-                k.c.text_muted
-            } else {
-                k.c.text_strong
-            };
+
+        if self.projects.is_empty() && orphans.is_empty() {
             list = list.child(
-                Button::new(&title)
-                    .help(&title)
-                    .variant(if selected {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .label_with(move |font, ink| {
-                        col()
-                            .w_full()
-                            .gap(3.)
-                            .child(text(title).font(font).color(ink).w_full().truncate())
-                            .child(text(status).font(small).color(muted).w_full().truncate())
-                    })
-                    .build(k)
-                    .key(format!("session-{index}"))
-                    .w_full()
-                    .h(56.)
-                    .shrink_by(0.)
-                    .on_press(move |s: &mut App, tx: &mut Tx| s.select(index, tx)),
+                col()
+                    .key("sidebar-empty")
+                    .padding(10.)
+                    .gap(8.)
+                    .child(
+                        text("No projects yet")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_strong),
+                    )
+                    .child(
+                        text("Add a project folder to start a session.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    ),
             );
         }
+
+        for project in &self.projects {
+            let project_id = project.id.clone();
+            let toggle_id = project_id.clone();
+            let add_id = project_id.clone();
+            let menu_id = project_id.clone();
+            let children = self.sessions_for_project(project);
+            let attention = Self::attention_for(&children);
+            let name = project.name.clone();
+            let expanded = project.expanded;
+            let path_help = project.path.display().to_string();
+            let reduced = style.reduced_motion();
+            let attention_key = format!("project-attention-{}", project.id);
+
+            let chevron = if expanded {
+                &adw_icons::CHEVRON_DOWN
+            } else {
+                &adw_icons::RIGHT
+            };
+            let icon_muted = k.c.icon_muted;
+            let title_font = k.ty.ui_medium;
+            let title_color = k.c.text_strong;
+            let collapsed_badge = if !expanded {
+                attention.map(|att| attention_dot(att, k, reduced, &attention_key))
+            } else {
+                None
+            };
+
+            let header_toggle = Button::new(&name)
+                .help(&path_help)
+                .variant(ButtonVariant::Ghost)
+                .label_with(move |_, _| {
+                    let mut r = row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(icon(chevron, 13.).color(icon_muted).a11y_hidden())
+                        .child(
+                            text(name)
+                                .font(title_font)
+                                .color(title_color)
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
+                        );
+                    if let Some(badge) = collapsed_badge {
+                        r = r.child(badge);
+                    }
+                    r
+                })
+                .build(k)
+                .key(format!("project-{project_id}"))
+                .expanded(expanded)
+                .grow(1.)
+                .min_w(0.)
+                .h(30.)
+                .on_press(move |s: &mut App, _: &mut Tx| s.toggle_project(&toggle_id));
+
+            let add_btn = IconButton::new(&adw_icons::PLUS)
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("New session in {}", project.name))
+                .build(k)
+                .key(format!("project-new-{project_id}"))
+                .help(format!("New session in {}", project.name))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.new_draft_in_project(&add_id, tx));
+
+            let menu_btn = IconButton::new(&adw_icons::DOTS)
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("Project actions for {}", project.name))
+                .build(k)
+                .key(format!("project-menu-{project_id}"))
+                .help("Project actions")
+                .on_press(move |s: &mut App, tx: &mut Tx| s.open_project_menu(menu_id.clone(), tx));
+
+            let mut group = col().gap(2.).shrink_by(0.).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(2.)
+                    .child(header_toggle)
+                    .child(add_btn)
+                    .child(menu_btn),
+            );
+
+            if expanded {
+                let mut nested = col()
+                    .ml(10.)
+                    .pl(8.)
+                    .gap(2.)
+                    .border_sides([0., 0., 0., 1.], k.c.border_muted);
+                if children.is_empty() {
+                    nested = nested.child(
+                        text("No sessions yet")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .px(8.)
+                            .py(4.),
+                    );
+                } else {
+                    for conv in children {
+                        nested = nested.child(self.session_row(conv, k, style));
+                    }
+                }
+                group = group.child(nested);
+            }
+            list = list.child(group);
+        }
+
+        if !orphans.is_empty() {
+            let expanded = self.orphans_expanded;
+            let attention = Self::attention_for(&orphans);
+            let chevron = if expanded {
+                &adw_icons::CHEVRON_DOWN
+            } else {
+                &adw_icons::RIGHT
+            };
+            let icon_muted = k.c.icon_muted;
+            let title_font = k.ty.ui_medium;
+            let title_color = k.c.text_muted;
+            let collapsed_badge = if !expanded {
+                attention
+                    .map(|att| attention_dot(att, k, style.reduced_motion(), "orphans-attention"))
+            } else {
+                None
+            };
+
+            let header_toggle = Button::new("Other sessions")
+                .help("Saved sessions whose folder is not in your project list")
+                .variant(ButtonVariant::Ghost)
+                .label_with(move |_, _| {
+                    let mut r = row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(icon(chevron, 13.).color(icon_muted).a11y_hidden())
+                        .child(
+                            text("Other sessions")
+                                .font(title_font)
+                                .color(title_color)
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
+                        );
+                    if let Some(badge) = collapsed_badge {
+                        r = r.child(badge);
+                    }
+                    r
+                })
+                .build(k)
+                .key("project-orphans")
+                .expanded(expanded)
+                .w_full()
+                .h(30.)
+                .on_press(|s: &mut App, _: &mut Tx| s.orphans_expanded = !s.orphans_expanded);
+
+            let mut group = col().gap(2.).shrink_by(0.).child(header_toggle);
+            if expanded {
+                let mut nested = col()
+                    .ml(10.)
+                    .pl(8.)
+                    .gap(2.)
+                    .border_sides([0., 0., 0., 1.], k.c.border_muted);
+                for conv in orphans {
+                    nested = nested.child(self.session_row(conv, k, style));
+                }
+                group = group.child(nested);
+            }
+            list = list.child(group);
+        }
+
+        let header = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .px(4.)
+            .child(
+                text("Projects")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .child(
+                Button::new("+ Add project")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Add a project folder (Ctrl+O)")
+                    .build(k)
+                    .key("add-project")
+                    .on_press(|s: &mut App, tx: &mut Tx| s.open_add_project_dialog(tx)),
+            );
+
+        let settings_selected = self.page == Page::Settings;
+        let settings_font = k.ty.ui;
+        let settings_btn = Button::new("Settings")
+            .variant(if settings_selected {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Ghost
+            })
+            .label_with(move |_, ink| {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(9.)
+                    .child(icon(&icons::SETTINGS, 16.).color(ink))
+                    .child(text("Settings").font(settings_font).color(ink).truncate())
+            })
+            .build(k)
+            .w_full()
+            .h((settings_font.size + 14.).max(32.))
+            .key("settings")
+            .on_press(|s: &mut App, _: &mut Tx| s.show(Page::Settings));
+
         col()
+            .key("sidebar-scope")
             .role("navigation")
-            .label("Sessions")
+            .label("Projects")
+            .focusable(true)
+            .tab_index(-1)
+            .landmark_entry()
+            .no_focus_ring()
+            .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+                if s.shell.overlays.active().is_some() || ev.mods != Mods::default() {
+                    return false;
+                }
+                match ev.key {
+                    Key::Up => s.step_sidebar_session(-1, tx),
+                    Key::Down => s.step_sidebar_session(1, tx),
+                    _ => false,
+                }
+            })
             .fill(k.c.page)
             .padding(10.)
-            .gap(10.)
-            .child(
-                Button::new("+  New session")
-                    .build(k)
-                    .key("new-session")
-                    .w_full()
-                    .on_press(|s: &mut App, _: &mut Tx| s.show(Page::New)),
-            )
+            .gap(8.)
+            .child(header.shrink_by(0.))
             .child(
                 scroll_bar(
                     k,
@@ -103,22 +344,172 @@ impl App {
                 .min_h(0.),
             )
             .child(
-                Button::new("Settings")
-                    .variant(ButtonVariant::Ghost)
-                    .build(k)
-                    .w_full()
-                    .key("settings")
-                    .on_press(|s: &mut App, _: &mut Tx| s.show(Page::Settings)),
+                col()
+                    .pt(8.)
+                    .shrink_by(0.)
+                    .border_sides([1., 0., 0., 0.], k.c.border_base)
+                    .child(settings_btn),
             )
     }
 
-    fn conversation(&self, index: usize, k: &Kit, style: &WindowTheme, env: &KitEnv) -> El {
-        let c = &self.sessions[index];
+    fn session_row(&self, c: &Conversation, k: &Kit, style: &WindowTheme) -> El {
+        let conv_id = c.id;
+        let selected = self.page == Page::Session(conv_id);
+        let title = c.session.history.title.clone();
+        let agent = if c.session.history.agent.is_empty() {
+            "No agent".to_owned()
+        } else {
+            c.session.history.agent.clone()
+        };
+        let status_kind = c.status_kind();
+        let status_label = c.sidebar_status();
+        let subtitle = match status_kind {
+            SessionStatus::Saved => agent.clone(),
+            _ => format!("{agent} · {status_label}"),
+        };
+        let tooltip = format!("{title} · {agent} · {status_label}");
+
+        let emphasized = selected
+            || c.unread
+            || matches!(
+                status_kind,
+                SessionStatus::NeedsPermission | SessionStatus::Running
+            );
+        let title_font = if emphasized { k.ty.ui_medium } else { k.ty.ui };
+        let small_font = k.ty.small;
+        let strong = k.c.text_strong;
+        let subtitle_color = match status_kind {
+            SessionStatus::NeedsPermission => k.c.warning.fg,
+            SessionStatus::Disconnected => k.c.danger.fg,
+            SessionStatus::Running | SessionStatus::Unread => k.c.text_accent,
+            _ => k.c.text_muted,
+        };
+        let indicator = session_indicator(status_kind, k, style.reduced_motion());
+        let menu_label = format!("Actions for {title}");
+
+        let select_btn = Button::new(&title)
+            .help(&tooltip)
+            .variant(if selected {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Ghost
+            })
+            .label_with(move |_, ink| {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(row().w(14.).h(14.).center().shrink_by(0.).child(indicator))
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(1.)
+                            .child(
+                                text(title)
+                                    .font(title_font)
+                                    .color(if emphasized { strong } else { ink })
+                                    .w_full()
+                                    .truncate(),
+                            )
+                            .child(
+                                text(subtitle)
+                                    .font(small_font)
+                                    .color(subtitle_color)
+                                    .w_full()
+                                    .truncate(),
+                            ),
+                    )
+            })
+            .build(k)
+            .key(format!("session-{conv_id}"))
+            .grow(1.)
+            .min_w(0.)
+            .h(46.)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.select(conv_id, tx));
+
+        let menu_btn = IconButton::new(&adw_icons::DOTS)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::Ghost)
+            .label(menu_label)
+            .build(k)
+            .key(format!("session-menu-{conv_id}"))
+            .help("Session actions")
+            .on_press(move |s: &mut App, tx: &mut Tx| s.open_session_menu(conv_id, tx));
+
+        row()
+            .w_full()
+            .center_y()
+            .gap(2.)
+            .shrink_by(0.)
+            .child(select_btn)
+            .child(menu_btn)
+    }
+
+    fn empty_state(&self, k: &Kit) -> El {
+        let mut content = col()
+            .key("empty-state")
+            .max_w(440.)
+            .gap(12.)
+            .padding(28.)
+            .child(
+                text(if self.projects.is_empty() {
+                    "Add a project to get started"
+                } else {
+                    "Select a session or start a new one"
+                })
+                .font(k.ty.ui_medium)
+                .color(k.c.text_strong),
+            )
+            .child(plain_text(
+                if self.projects.is_empty() {
+                    "Register a local project folder in the sidebar to start coding agent sessions."
+                } else {
+                    "Choose a session from the sidebar, or click + next to a project to open a draft."
+                },
+                k,
+            ))
+            .child(
+                row().gap(8.).flex_wrap().child(
+                    Button::new("+ Add project")
+                        .variant(ButtonVariant::Submit)
+                        .build(k)
+                        .key("empty-add-project")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.open_add_project_dialog(tx)),
+                ),
+            );
+        if self.agents.is_empty() {
+            content = content
+                .child(
+                    text("No ACP agents found on PATH.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Configure agents in Settings")
+                        .variant(ButtonVariant::Neutral)
+                        .build(k)
+                        .key("empty-settings")
+                        .on_press(|s: &mut App, _: &mut Tx| s.show(Page::Settings)),
+                );
+        }
+        col().w_full().h_full().center().child(content)
+    }
+
+    fn conversation(&self, conv_id: usize, k: &Kit, style: &WindowTheme, env: &KitEnv) -> El {
+        let Some(c) = self.find_session(conv_id) else {
+            return self.empty_state(k);
+        };
         let session = &c.session;
         let h = &session.history;
+        let agent_label = if h.agent.is_empty() {
+            "No agent"
+        } else {
+            &h.agent
+        };
         let mut header = row()
             .center_y()
-            .gap(12.)
+            .gap(10.)
             .padding(14.)
             .child(
                 col()
@@ -127,12 +518,13 @@ impl App {
                     .gap(3.)
                     .child(
                         text(&h.title)
+                            .key("session-title-heading")
                             .font(k.ty.ui_medium)
                             .color(k.c.text_strong)
                             .truncate(),
                     )
                     .child(
-                        text(format!("{} · {}", h.agent, h.cwd.display()))
+                        text(format!("{agent_label} · {}", h.cwd.display()))
                             .font(k.ty.small)
                             .color(k.c.text_muted)
                             .truncate(),
@@ -153,38 +545,143 @@ impl App {
                 })
                 .build(k)
                 .key("resume")
-                .on_press(move |s: &mut App, _: &mut Tx| s.connect(index)),
+                .on_press(move |s: &mut App, _: &mut Tx| s.connect(conv_id)),
             );
         }
+        header = header
+            .child(
+                IconButton::new(&icons::PENCIL)
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Rename session")
+                    .build(k)
+                    .key("rename-session")
+                    .help("Rename session")
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_rename_dialog(conv_id, tx)),
+            )
+            .child(
+                IconButton::new(&icons::TRASH)
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Delete session")
+                    .build(k)
+                    .key("delete-session")
+                    .help("Delete session")
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_delete_dialog(conv_id, tx)),
+            );
+
         let mut body = col().child(header.shrink_by(0.));
         if let Some(error) = &session.save_error {
-            body = body.child(plain_text(error, k).padding(12.))
+            body = body.child(plain_text(error, k).padding(12.));
         }
         if let Phase::Disconnected(error) = &session.phase {
             body = body.child(plain_text(error, k).padding(12.).key("disconnected"));
         }
-        let messages = c.transcript.view(
-            self,
-            |s| match s.page {
-                Page::Session(i) => &s.sessions[i].rows,
-                _ => &[],
-            },
-            None,
-            style,
-            env,
-            |source, k| {
-                Markdown::new(source)
-                    .selectable(true)
-                    .tasks_read_only()
-                    .wrap_code(true)
-                    .render(&MarkdownStyle::from_kit(k))
-                    .key("prose")
-                    .w_full()
-                    .clip_soft(0.)
-            },
-            |s, id, open| s.current_mut().toggle(id, open),
-        );
-        body = body.child(messages.key("reading"));
+
+        if session.phase == Phase::Draft && c.rows.is_empty() {
+            let project_name = self
+                .project_for_cwd(&h.cwd)
+                .map(|p| p.name.as_str())
+                .unwrap_or("Project");
+            let mut draft_panel = col()
+                .key("draft-intro")
+                .max_w(620.)
+                .gap(12.)
+                .padding(24.)
+                .child(
+                    text(project_name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_strong),
+                )
+                .child(
+                    text(h.cwd.display().to_string())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                );
+            if self.agents.is_empty() {
+                draft_panel = draft_panel
+                    .child(plain_text(
+                        "No ACP agents configured. Add an agent in Settings before sending a prompt.",
+                        k,
+                    ))
+                    .child(
+                        Button::new("Open Settings")
+                            .variant(ButtonVariant::Submit)
+                            .build(k)
+                            .key("draft-open-settings")
+                            .on_press(|s: &mut App, _: &mut Tx| s.show(Page::Settings)),
+                    );
+            } else {
+                let mut agent_buttons = row().gap(6.).flex_wrap();
+                for (i, agent) in self.agents.iter().enumerate() {
+                    let selected_agent = h.agent == agent.name;
+                    let name = agent.name.clone();
+                    agent_buttons = agent_buttons.child(
+                        Button::new(&agent.name)
+                            .control_size(ControlSize::Small)
+                            .variant(if selected_agent {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .build(k)
+                            .key(format!("draft-agent-{i}"))
+                            .on_press(move |s: &mut App, _: &mut Tx| {
+                                s.set_draft_agent(conv_id, name.clone())
+                            }),
+                    );
+                }
+                draft_panel = draft_panel
+                    .child(
+                        col()
+                            .gap(6.)
+                            .child(text("Agent").font(k.ty.small).color(k.c.text_muted))
+                            .child(agent_buttons),
+                    )
+                    .child(
+                        text("Send your first message below to start the session.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    );
+            }
+            body = body.child(
+                col()
+                    .key("reading")
+                    .grow(1.)
+                    .min_h(0.)
+                    .center()
+                    .child(draft_panel),
+            );
+        } else {
+            let messages = c.transcript.view(
+                self,
+                |s| match s.page {
+                    Page::Session(id) => s.find_session(id).map_or(&[], |c| c.rows.as_slice()),
+                    _ => &[],
+                },
+                None,
+                style,
+                env,
+                |source, k| {
+                    Markdown::new(source)
+                        .selectable(true)
+                        .tasks_read_only()
+                        .wrap_code(true)
+                        .render(&MarkdownStyle::from_kit(k))
+                        .key("prose")
+                        .w_full()
+                        .clip_soft(0.)
+                },
+                |s, id, open| {
+                    if let Some(c) = s.current_mut() {
+                        c.toggle(id, open);
+                    }
+                },
+            );
+            body = body.child(messages.key("reading"));
+        }
+
         if let Some(request) = session.requests.front() {
             let mut buttons = row().gap(6.).flex_wrap();
             for (n, (option, label)) in request.options.iter().enumerate() {
@@ -195,10 +692,9 @@ impl App {
                         .build(k)
                         .key(format!("permission-{n}"))
                         .on_press(move |s: &mut Self, _: &mut Tx| {
-                            s.error = s.sessions[index]
-                                .session
-                                .answer(id.clone(), Some(&option))
-                                .err();
+                            if let Some(conv) = s.find_session_mut(conv_id) {
+                                s.error = conv.session.answer(id.clone(), Some(&option)).err();
+                            }
                         }),
                 );
             }
@@ -209,7 +705,9 @@ impl App {
                     .build(k)
                     .key("dismiss")
                     .on_press(move |s: &mut Self, _: &mut Tx| {
-                        s.error = s.sessions[index].session.answer(id.clone(), None).err()
+                        if let Some(conv) = s.find_session_mut(conv_id) {
+                            s.error = conv.session.answer(id.clone(), None).err();
+                        }
                     }),
             );
             body = body.child(
@@ -225,24 +723,35 @@ impl App {
                     .child(buttons),
             );
         }
+
+        let can_send = session.phase == Phase::Ready
+            || (session.phase == Phase::Draft && self.has_agent(&h.agent));
         let action = match session.phase {
             Phase::Running => Button::new("Stop").build(k).key("cancel").on_press(
-                move |s: &mut Self, _: &mut Tx| s.error = s.sessions[index].session.cancel().err(),
+                move |s: &mut Self, _: &mut Tx| {
+                    if let Some(conv) = s.find_session_mut(conv_id) {
+                        s.error = conv.session.cancel().err();
+                    }
+                },
             ),
             _ => Button::new("Send")
                 .variant(ButtonVariant::Submit)
-                .disabled(session.phase != Phase::Ready)
+                .disabled(!can_send)
                 .build(k)
                 .key("send")
                 .on_press(Self::submit),
         };
         let composer = Composer {
             key: "draft",
-            placeholder: "Message the agent…",
-            draft: |s: &mut Self| &mut s.current_mut().draft,
+            placeholder: if session.phase == Phase::Draft {
+                "Ask the agent to work on this project…"
+            } else {
+                "Message the agent…"
+            },
+            draft: |s: &mut Self| &mut s.current_mut().expect("active conversation").draft,
             submit: Self::submit,
             top: None,
-            actions: Some(row().child(rune::el().grow(1.)).child(action)),
+            actions: Some(row().child(el().grow(1.)).child(action)),
             suggest: None,
         }
         .build(&c.draft, k);
@@ -253,5 +762,396 @@ impl App {
                 .shrink_by(0.)
                 .child(composer.w_full().max_w(838.).padding(14.)),
         )
+    }
+
+    fn project_menu_popover(&self, k: &Kit) -> Popup {
+        let Some(MenuTarget::Project(project_id)) = &self.menu_target else {
+            return el().into();
+        };
+        let Some(project) = self.projects.iter().find(|p| &p.id == project_id) else {
+            return el().into();
+        };
+        let new_id = project.id.clone();
+        let remove_id = project.id.clone();
+        let body = col()
+            .gap(4.)
+            .child(
+                text(project.path.display().to_string())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .px(8.)
+                    .py(4.)
+                    .wrap_anywhere(),
+            )
+            .child(
+                Button::new("New session")
+                    .variant(ButtonVariant::Ghost)
+                    .build(k)
+                    .w_full()
+                    .key("menu-project-new-session")
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        s.shell.overlays.dismiss(tx);
+                        s.new_draft_in_project(&new_id, tx);
+                    }),
+            )
+            .child(
+                Button::new("Remove project…")
+                    .variant(ButtonVariant::Ghost)
+                    .build(k)
+                    .w_full()
+                    .key("menu-project-remove")
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        s.open_remove_project_dialog(remove_id.clone(), tx);
+                    }),
+            );
+        Popup {
+            body,
+            placement: Placement::BottomEnd,
+            width: 240.,
+            max_height: 220.,
+            menus: vec![],
+        }
+    }
+
+    fn session_menu_popover(&self, k: &Kit) -> Popup {
+        let Some(MenuTarget::Session(conv_id)) = self.menu_target else {
+            return el().into();
+        };
+        if self.find_session(conv_id).is_none() {
+            return el().into();
+        }
+        let body = col()
+            .gap(4.)
+            .child(
+                Button::new("Rename…")
+                    .variant(ButtonVariant::Ghost)
+                    .build(k)
+                    .w_full()
+                    .key("menu-session-rename")
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_rename_dialog(conv_id, tx)),
+            )
+            .child(
+                Button::new("Delete session…")
+                    .variant(ButtonVariant::Ghost)
+                    .build(k)
+                    .w_full()
+                    .key("menu-session-delete")
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_delete_dialog(conv_id, tx)),
+            );
+        Popup {
+            body,
+            placement: Placement::BottomEnd,
+            width: 196.,
+            max_height: 160.,
+            menus: vec![],
+        }
+    }
+
+    fn add_project_dialog(&self, k: &Kit) -> El {
+        let mut body = col()
+            .gap(12.)
+            .child(
+                col()
+                    .gap(6.)
+                    .child(text("Folder path").font(k.ty.small).color(k.c.text_muted))
+                    .child(
+                        row()
+                            .gap(6.)
+                            .center_y()
+                            .child(
+                                TextInput::new(&self.add_project_path)
+                                    .label("Folder path")
+                                    .placeholder("/path/to/project")
+                                    .width(None)
+                                    .on_edit(|s: &mut App| &mut s.add_project_path)
+                                    .on_submit(|s: &mut App, tx: &mut Tx| s.confirm_add_project(tx))
+                                    .build(k)
+                                    .key("add-project-path")
+                                    .grow(1.)
+                                    .min_w(0.),
+                            )
+                            .child(
+                                Button::new(if self.folder_picker.is_some() {
+                                    "Opening…"
+                                } else {
+                                    "Browse…"
+                                })
+                                .variant(ButtonVariant::Neutral)
+                                .disabled(self.folder_picker.is_some())
+                                .build(k)
+                                .key("browse-project-folder")
+                                .on_press(|s: &mut App, _: &mut Tx| s.browse_project_folder()),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(6.)
+                    .child(
+                        text("Display name (optional)")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        TextInput::new(&self.add_project_name)
+                            .label("Display name")
+                            .placeholder("Defaults to folder name")
+                            .width(None)
+                            .on_edit(|s: &mut App| &mut s.add_project_name)
+                            .on_submit(|s: &mut App, tx: &mut Tx| s.confirm_add_project(tx))
+                            .build(k)
+                            .key("add-project-name"),
+                    ),
+            );
+        if let Some(err) = &self.dialog_error {
+            body = body.child(
+                text(err)
+                    .key("dialog-error")
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
+        body.child(
+            row()
+                .gap(8.)
+                .child(el().grow(1.))
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .build(k)
+                        .key("cancel-dialog")
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            s.folder_picker = None;
+                            s.shell.overlays.dismiss(tx);
+                        }),
+                )
+                .child(
+                    Button::new("Add project")
+                        .variant(ButtonVariant::Submit)
+                        .build(k)
+                        .key("confirm-add-project")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.confirm_add_project(tx)),
+                ),
+        )
+    }
+
+    fn rename_session_dialog(&self, k: &Kit) -> El {
+        let mut body = col().gap(12.).child(
+            col()
+                .gap(6.)
+                .child(text("Session name").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    TextInput::new(&self.rename_input)
+                        .label("Session name")
+                        .width(None)
+                        .on_edit(|s: &mut App| &mut s.rename_input)
+                        .on_submit(|s: &mut App, tx: &mut Tx| s.confirm_rename(tx))
+                        .build(k)
+                        .key("rename-session-input"),
+                ),
+        );
+        if let Some(err) = &self.dialog_error {
+            body = body.child(
+                text(err)
+                    .key("dialog-error")
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
+        body.child(
+            row()
+                .gap(8.)
+                .child(el().grow(1.))
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .build(k)
+                        .key("cancel-dialog")
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            s.shell.overlays.dismiss(tx);
+                        }),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Submit)
+                        .build(k)
+                        .key("confirm-rename-session")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.confirm_rename(tx)),
+                ),
+        )
+    }
+
+    fn delete_session_dialog(&self, k: &Kit) -> El {
+        let Some(conv_id) = self.delete_target else {
+            return el();
+        };
+        let Some(conv) = self.find_session(conv_id) else {
+            return el();
+        };
+        let title = &conv.session.history.title;
+        let detail = if conv.session.is_live() {
+            "Its running agent process will be stopped and the saved transcript will be removed."
+        } else if conv.session.is_persisted() {
+            "This removes the saved session transcript from Rustoco."
+        } else {
+            "This discards the unsent draft session."
+        };
+        let mut body = col()
+            .gap(12.)
+            .child(plain_text(&format!("Delete \"{title}\"?"), k))
+            .child(text(detail).font(k.ty.small).color(k.c.text_muted).wrap());
+        if let Some(err) = &self.dialog_error {
+            body = body.child(
+                text(err)
+                    .key("dialog-error")
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
+        body.child(
+            row()
+                .gap(8.)
+                .child(el().grow(1.))
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .build(k)
+                        .key("cancel-dialog")
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            s.shell.overlays.dismiss(tx);
+                        }),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .build(k)
+                        .key("confirm-delete-session")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.confirm_delete(tx)),
+                ),
+        )
+    }
+
+    fn remove_project_dialog(&self, k: &Kit) -> El {
+        let Some(project_id) = &self.remove_project_target else {
+            return el();
+        };
+        let Some(project) = self.projects.iter().find(|p| &p.id == project_id) else {
+            return el();
+        };
+        let norm = normalize_path(&project.path);
+        let saved_count = self
+            .sessions
+            .iter()
+            .filter(|c| normalize_path(&c.session.history.cwd) == norm && c.session.is_persisted())
+            .count();
+        let mut body = col()
+            .gap(10.)
+            .child(plain_text(
+                &format!("Remove \"{}\" from Rustoco?", project.name),
+                k,
+            ))
+            .child(
+                text(format!(
+                    "Files in {} are not modified or deleted.",
+                    project.path.display()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+            );
+        if saved_count > 0 {
+            let noun = if saved_count == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            body = body.child(
+                text(format!(
+                    "Its {saved_count} saved {noun} will stay accessible under Other sessions. Any active agent processes will be stopped."
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+            );
+        }
+        body.child(
+            row()
+                .gap(8.)
+                .child(el().grow(1.))
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .build(k)
+                        .key("cancel-dialog")
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            s.shell.overlays.dismiss(tx);
+                        }),
+                )
+                .child(
+                    Button::new("Remove project")
+                        .variant(ButtonVariant::Danger)
+                        .build(k)
+                        .key("confirm-remove-project")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.confirm_remove_project(tx)),
+                ),
+        )
+    }
+}
+
+fn dot(size: f32, color: rune::Color, label: &'static str) -> El {
+    el().w(size)
+        .h(size)
+        .radius(size / 2.)
+        .fill(color)
+        .label(label)
+}
+
+fn attention_dot(attention: ProjectAttention, k: &Kit, reduced: bool, key: &str) -> El {
+    let elem = match attention {
+        ProjectAttention::NeedsPermission => icon(&icons::ALERT, 13.)
+            .color(k.c.warning.fg)
+            .label("Needs permission"),
+        ProjectAttention::Running if !reduced => Loader::new()
+            .size(12.)
+            .color(k.c.bg_accent)
+            .build(k)
+            .label("Running"),
+        ProjectAttention::Running => dot(8., k.c.bg_accent, "Running"),
+        ProjectAttention::Unread => dot(7., k.c.success.fg, "Completed"),
+        ProjectAttention::Disconnected => dot(8., k.c.danger.fg, "Disconnected"),
+    };
+    elem.key(key.to_owned())
+}
+
+fn session_indicator(status: SessionStatus, k: &Kit, reduced: bool) -> El {
+    match status {
+        SessionStatus::NeedsPermission => icon(&icons::ALERT, 13.)
+            .color(k.c.warning.fg)
+            .label("Needs permission"),
+        SessionStatus::Running if !reduced => Loader::new()
+            .size(12.)
+            .color(k.c.bg_accent)
+            .build(k)
+            .label("Running"),
+        SessionStatus::Running => dot(8., k.c.bg_accent, "Running"),
+        SessionStatus::Connecting if !reduced => Loader::new()
+            .size(12.)
+            .color(k.c.text_muted)
+            .build(k)
+            .label("Connecting"),
+        SessionStatus::Connecting => dot(7., k.c.text_muted, "Connecting"),
+        SessionStatus::Ready => dot(7., k.c.success.fg, "Ready"),
+        SessionStatus::Unread => dot(8., k.c.success.fg, "Completed"),
+        SessionStatus::Disconnected => dot(8., k.c.danger.fg, "Disconnected"),
+        SessionStatus::Draft => el()
+            .w(7.)
+            .h(7.)
+            .radius(3.5)
+            .border(1.5, k.c.border_strong)
+            .label("Draft"),
+        SessionStatus::Saved => dot(6., k.c.border_strong, "Saved"),
     }
 }

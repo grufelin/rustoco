@@ -3,8 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
+
+const MAX_AUTO_TITLE_CHARS: usize = 52;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Agent {
@@ -18,6 +25,32 @@ impl Agent {
     pub fn validate(&self) -> io::Result<()> {
         if self.name.trim().is_empty() || self.program.trim().is_empty() {
             return Err(io::Error::other("Enter an agent name and executable"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default = "default_true")]
+    pub expanded: bool,
+    #[serde(default)]
+    pub default_agent: Option<String>,
+}
+
+impl Project {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.id.trim().is_empty() {
+            return Err(io::Error::other("Project entry is missing an id"));
+        }
+        if self.name.trim().is_empty() {
+            return Err(io::Error::other("Project entry is missing a name"));
+        }
+        if self.path.as_os_str().is_empty() {
+            return Err(io::Error::other("Project entry is missing a path"));
         }
         Ok(())
     }
@@ -46,6 +79,106 @@ pub struct History {
     pub agent: String,
     pub remote: Option<String>,
     pub messages: Vec<Message>,
+    #[serde(default)]
+    pub auto_title: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn system_time_millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = platform::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = platform::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn project_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub fn next_project_id(existing: &[Project]) -> String {
+    let mut n = existing
+        .iter()
+        .filter_map(|p| p.id.strip_prefix("proj-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    loop {
+        let candidate = format!("proj-{n}");
+        if !existing.iter().any(|p| p.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn validate_new_project_dir(raw: &str, existing: &[Project]) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a project folder path".into());
+    }
+    let expanded = expand_user_path(trimmed);
+    if !expanded.exists() {
+        return Err(format!("Folder does not exist: {}", expanded.display()));
+    }
+    if !expanded.is_dir() {
+        return Err(format!("Path is not a folder: {}", expanded.display()));
+    }
+    let canonical = expanded
+        .canonicalize()
+        .map_err(|e| format!("Cannot open folder: {e}"))?;
+    if existing
+        .iter()
+        .any(|project| normalize_path(&project.path) == canonical)
+    {
+        return Err(format!("Project already added: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+/// Derive a concise single-line session title from the first user prompt.
+pub fn derive_title(prompt: &str) -> String {
+    let cleaned = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "New session".into();
+    }
+    if cleaned.chars().count() <= MAX_AUTO_TITLE_CHARS {
+        return cleaned;
+    }
+    let mut prefix: String = cleaned.chars().take(MAX_AUTO_TITLE_CHARS).collect();
+    if let Some(pos) = prefix.rfind(' ')
+        && prefix[..pos].chars().count() >= 18
+    {
+        prefix.truncate(pos);
+    }
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || ",;:.-".contains(c));
+    format!("{trimmed}…")
 }
 
 pub struct Store(pub PathBuf);
@@ -55,6 +188,46 @@ impl Store {
         let root = platform::config_home()
             .ok_or_else(|| io::Error::other("Set HOME or XDG_CONFIG_HOME"))?;
         Ok(Self(root.join("rustoco")))
+    }
+
+    pub fn projects_path(&self) -> PathBuf {
+        self.0.join("projects.json")
+    }
+
+    pub fn has_projects_file(&self) -> bool {
+        self.projects_path().exists()
+    }
+
+    pub fn projects(&self) -> io::Result<Vec<Project>> {
+        let projects: Vec<Project> = match fs::read(self.projects_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for (i, project) in projects.iter().enumerate() {
+            project.validate()?;
+            if projects[..i].iter().any(|p| p.id == project.id) {
+                return Err(io::Error::other(format!(
+                    "Duplicate project id: {}",
+                    project.id
+                )));
+            }
+            let norm = normalize_path(&project.path);
+            if projects[..i]
+                .iter()
+                .any(|p| normalize_path(&p.path) == norm)
+            {
+                return Err(io::Error::other(format!(
+                    "Duplicate project path: {}",
+                    project.path.display()
+                )));
+            }
+        }
+        Ok(projects)
+    }
+
+    pub fn save_projects(&self, projects: &[Project]) -> io::Result<()> {
+        write_json(&self.projects_path(), projects)
     }
 
     pub fn agents(&self) -> io::Result<Vec<Agent>> {
@@ -107,29 +280,46 @@ impl Store {
         Ok(file.keep()?.1)
     }
 
+    pub fn delete_session(&self, path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn histories(&self) -> io::Result<Vec<(PathBuf, io::Result<History>)>> {
         let files = match fs::read_dir(self.0.join("sessions")) {
             Ok(files) => files,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut paths = Vec::new();
+        let mut records = Vec::new();
         for entry in files {
             let entry = entry?;
             if entry.file_type()?.is_file()
                 && entry.path().extension().is_some_and(|ext| ext == "json")
             {
-                paths.push((entry.metadata()?.modified()?, entry.path()));
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(system_time_millis)
+                    .unwrap_or(0);
+                let path = entry.path();
+                let parsed: io::Result<History> = fs::read(&path)
+                    .and_then(|b| Ok(serde_json::from_slice::<History>(&b)?))
+                    .map(|mut h| {
+                        if h.updated_at == 0 {
+                            h.updated_at = mtime;
+                        }
+                        h
+                    });
+                let sort_key = parsed.as_ref().map_or(mtime, |h| h.updated_at);
+                records.push((sort_key, path, parsed));
             }
         }
-        paths.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-        Ok(paths
-            .into_iter()
-            .map(|(_, p)| {
-                let h = fs::read(&p).and_then(|b| Ok(serde_json::from_slice(&b)?));
-                (p, h)
-            })
-            .collect())
+        records.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        Ok(records.into_iter().map(|(_, p, h)| (p, h)).collect())
     }
 }
 
@@ -155,6 +345,8 @@ fn sessions_survive_restart_and_one_bad_file_does_not_hide_the_rest() {
         agent: "Local".into(),
         remote: None,
         messages: vec![],
+        auto_title: false,
+        updated_at: 100,
     };
     let path = store.create(&h).unwrap();
     h.remote = Some("session-1".into());
@@ -172,6 +364,102 @@ fn sessions_survive_restart_and_one_bad_file_does_not_hide_the_rest() {
         .unwrap();
     assert_eq!(restored.messages, h.messages);
     assert_eq!(restored.remote, h.remote);
+}
+
+#[test]
+fn legacy_history_without_new_fields_deserializes_and_sorts_by_recency() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let legacy_path = sessions_dir.join("session-legacy.json");
+    fs::write(
+        &legacy_path,
+        r#"{"title":"Old thread","cwd":"/tmp","agent":"OpenCode","remote":null,"messages":[]}"#,
+    )
+    .unwrap();
+    let loaded = store.histories().unwrap();
+    assert_eq!(loaded.len(), 1);
+    let history = loaded[0].1.as_ref().unwrap();
+    assert_eq!(history.title, "Old thread");
+    assert!(!history.auto_title);
+    assert!(history.updated_at > 0);
+}
+
+#[test]
+fn projects_persist_collapse_state_and_reject_invalid_or_duplicate_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    let plain_file = dir.path().join("notes.txt");
+    fs::create_dir(&repo_a).unwrap();
+    fs::create_dir(&repo_b).unwrap();
+    fs::write(&plain_file, "hi").unwrap();
+
+    assert!(!store.has_projects_file());
+    assert!(store.projects().unwrap().is_empty());
+
+    let canonical_a = validate_new_project_dir(repo_a.to_str().unwrap(), &[]).unwrap();
+    let proj_a = Project {
+        id: next_project_id(&[]),
+        name: project_name_from_path(&canonical_a),
+        path: canonical_a.clone(),
+        expanded: false,
+        default_agent: Some("OpenCode".into()),
+    };
+    assert_eq!(proj_a.id, "proj-1");
+    assert_eq!(proj_a.name, "repo-a");
+
+    // Reject duplicates, files, missing paths, and blank input.
+    assert!(validate_new_project_dir("", std::slice::from_ref(&proj_a)).is_err());
+    assert!(
+        validate_new_project_dir(repo_a.to_str().unwrap(), std::slice::from_ref(&proj_a)).is_err()
+    );
+    assert!(
+        validate_new_project_dir(plain_file.to_str().unwrap(), std::slice::from_ref(&proj_a))
+            .is_err()
+    );
+    assert!(
+        validate_new_project_dir(
+            dir.path().join("missing").to_str().unwrap(),
+            std::slice::from_ref(&proj_a)
+        )
+        .is_err()
+    );
+
+    let canonical_b =
+        validate_new_project_dir(repo_b.to_str().unwrap(), std::slice::from_ref(&proj_a)).unwrap();
+    let proj_b = Project {
+        id: next_project_id(std::slice::from_ref(&proj_a)),
+        name: project_name_from_path(&canonical_b),
+        path: canonical_b,
+        expanded: true,
+        default_agent: None,
+    };
+    assert_eq!(proj_b.id, "proj-2");
+
+    store
+        .save_projects(&[proj_a.clone(), proj_b.clone()])
+        .unwrap();
+    assert!(store.has_projects_file());
+    let reloaded = store.projects().unwrap();
+    assert_eq!(reloaded, vec![proj_a, proj_b]);
+}
+
+#[test]
+fn derive_title_normalizes_whitespace_and_truncates_cleanly() {
+    assert_eq!(derive_title("   \n\t  "), "New session");
+    assert_eq!(
+        derive_title("  Fix   parser\nfor   JSON  "),
+        "Fix parser for JSON"
+    );
+    let long =
+        "Investigate why background sessions lose scroll state when switching projects rapidly";
+    let title = derive_title(long);
+    assert!(title.ends_with('…'));
+    assert!(title.chars().count() <= MAX_AUTO_TITLE_CHARS + 1);
+    assert!(!title.contains('\n'));
 }
 
 #[test]

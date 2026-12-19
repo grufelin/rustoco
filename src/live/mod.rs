@@ -1,22 +1,64 @@
 mod forms;
+mod icons;
 mod transcript;
 mod view;
 
 use crate::{
+    platform,
     rendering::RenderPreference,
     session::{Phase, Session},
-    storage::{Agent, Store},
+    storage::{
+        Agent, Project, Store, expand_user_path, next_project_id, normalize_path,
+        project_name_from_path, validate_new_project_dir,
+    },
 };
 use rune::{TextEdit, Tx, Waker};
-use runestone::shell::{Action, Shell};
+use runestone::shell::{Action, Overlay, Shell};
+use std::{
+    cmp::Reverse,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
 use transcript::Conversation;
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Page {
-    New,
+    Empty,
     Settings,
     Session(usize),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuTarget {
+    Project(String),
+    Session(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProjectAttention {
+    Disconnected = 1,
+    Unread = 2,
+    Running = 3,
+    NeedsPermission = 4,
+}
+
+const DIALOG_ADD_PROJECT: Overlay = Overlay::Dialog {
+    id: "add-project",
+    title: "Add project",
+};
+const DIALOG_RENAME_SESSION: Overlay = Overlay::Dialog {
+    id: "rename-session",
+    title: "Rename session",
+};
+const DIALOG_DELETE_SESSION: Overlay = Overlay::Dialog {
+    id: "delete-session",
+    title: "Delete session",
+};
+const DIALOG_REMOVE_PROJECT: Overlay = Overlay::Dialog {
+    id: "remove-project",
+    title: "Remove project",
+};
 
 struct App {
     shell: Shell,
@@ -24,9 +66,22 @@ struct App {
     rendering: RenderPreference,
     store: Option<Store>,
     agents: Vec<Agent>,
+    projects: Vec<Project>,
+    projects_load_failed: bool,
+    orphans_expanded: bool,
     sessions: Vec<Conversation>,
+    next_session_id: usize,
     page: Page,
     form: forms::Form,
+    menu_target: Option<MenuTarget>,
+    add_project_path: TextEdit,
+    add_project_name: TextEdit,
+    folder_picker: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    rename_target: Option<usize>,
+    rename_input: TextEdit,
+    delete_target: Option<usize>,
+    remove_project_target: Option<String>,
+    dialog_error: Option<String>,
     error: Option<String>,
     waker: Option<Waker>,
 }
@@ -40,24 +95,38 @@ impl App {
         let mut shell = Shell::new(rune_adwaita::theme());
         shell.appearance.set_text_weight(Some(400.));
         shell.appearance.set_base_size(Some(16.));
-        shell.sidebar_ratio = 0.26;
+        shell.sidebar_ratio = 0.24;
+
         let mut error = None;
         let mut agents = vec![];
+        let mut projects = vec![];
+        let mut projects_load_failed = false;
         let mut sessions = vec![];
+        let mut next_session_id = 0usize;
+
         let store = match storage {
             Ok(store) => {
                 match store.agents() {
                     Ok(config) => agents = config,
                     Err(e) => error = Some(format!("Cannot load agents.json: {e}")),
                 }
+                let had_projects_file = store.has_projects_file();
+                match store.projects() {
+                    Ok(loaded) => projects = loaded,
+                    Err(e) => {
+                        projects_load_failed = true;
+                        error = Some(format!("Cannot load projects.json: {e}"));
+                    }
+                }
                 match store.histories() {
                     Ok(histories) => {
                         for (path, record) in histories {
                             match record {
-                                Ok(h) => sessions.push(Conversation::new(
-                                    sessions.len(),
-                                    Session::restore(path, h),
-                                )),
+                                Ok(h) => {
+                                    let id = next_session_id;
+                                    next_session_id += 1;
+                                    sessions.push(Conversation::new(id, Session::restore(path, h)));
+                                }
                                 Err(e) => {
                                     error = Some(format!("Cannot read {}: {e}", path.display()))
                                 }
@@ -66,6 +135,29 @@ impl App {
                     }
                     Err(e) => error = Some(format!("Cannot read sessions: {e}")),
                 }
+
+                // One-time migration: adopt existing sessions' directories as projects
+                // when projects.json does not exist yet.
+                if !had_projects_file && !projects_load_failed && !sessions.is_empty() {
+                    let mut migrated = false;
+                    for conv in &sessions {
+                        let cwd = normalize_path(&conv.session.history.cwd);
+                        if !projects.iter().any(|p| normalize_path(&p.path) == cwd) {
+                            let id = next_project_id(&projects);
+                            projects.push(Project {
+                                id,
+                                name: project_name_from_path(&cwd),
+                                path: cwd,
+                                expanded: true,
+                                default_agent: None,
+                            });
+                            migrated = true;
+                        }
+                    }
+                    if migrated && let Err(e) = store.save_projects(&projects) {
+                        error = Some(format!("Cannot save projects.json: {e}"));
+                    }
+                }
                 Some(store)
             }
             Err(e) => {
@@ -73,16 +165,15 @@ impl App {
                 None
             }
         };
-        let page = if sessions.is_empty() {
-            Page::New
-        } else {
-            Page::Session(0)
-        };
-        Self {
+
+        let mut app = Self {
             shell,
             actions: vec![
-                Action::new("new", "New session", "mod+n", |s: &mut Self, _| {
-                    s.show(Page::New)
+                Action::new("new", "New session", "mod+n", |s: &mut Self, tx| {
+                    s.new_session_shortcut(tx)
+                }),
+                Action::new("add-project", "Add project", "mod+o", |s: &mut Self, tx| {
+                    s.open_add_project_dialog(tx)
                 }),
                 Action::new("settings", "Settings", "mod+i", |s: &mut Self, _| {
                     s.show(Page::Settings)
@@ -91,12 +182,35 @@ impl App {
             rendering,
             store,
             agents,
+            projects,
+            projects_load_failed,
+            orphans_expanded: true,
             sessions,
-            page,
+            next_session_id,
+            page: Page::Empty,
             form: forms::Form::new(),
+            menu_target: None,
+            add_project_path: TextEdit::default(),
+            add_project_name: TextEdit::default(),
+            folder_picker: None,
+            rename_target: None,
+            rename_input: TextEdit::default(),
+            delete_target: None,
+            remove_project_target: None,
+            dialog_error: None,
             error,
             waker: None,
+        };
+
+        if let Some(first) = app.most_recent_session_id() {
+            app.page = Page::Session(first);
+        } else if let Some(project_id) = app.projects.first().map(|p| p.id.clone()) {
+            let id = app.create_draft_in_project(&project_id);
+            if let Some(id) = id {
+                app.page = Page::Session(id);
+            }
         }
+        app
     }
 
     fn show(&mut self, page: Page) {
@@ -104,84 +218,595 @@ impl App {
         self.error = None;
     }
 
-    fn select(&mut self, index: usize, tx: &mut Tx) {
-        self.show(Page::Session(index));
-        tx.instant();
-        self.sessions[index].transcript.restore(tx);
+    fn active_session_id(&self) -> Option<usize> {
+        match self.page {
+            Page::Session(id) => Some(id),
+            _ => None,
+        }
     }
 
-    fn begin(&mut self, tx: &mut Tx) -> Result<(), String> {
-        let store = self.store.as_ref().ok_or("No writable config directory")?;
-        let agent = self
-            .agents
-            .get(self.form.agent)
-            .ok_or("Add an agent in Settings")?;
-        let cwd = self.form.cwd.text.trim();
-        let title = match self.form.title.text.trim() {
-            "" => format!(
-                "{} · {}",
-                agent.name,
-                std::path::Path::new(cwd)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ),
-            title => title.to_owned(),
+    fn find_session(&self, id: usize) -> Option<&Conversation> {
+        self.sessions.iter().find(|c| c.id == id)
+    }
+
+    fn find_session_mut(&mut self, id: usize) -> Option<&mut Conversation> {
+        self.sessions.iter_mut().find(|c| c.id == id)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Conversation> {
+        let id = self.active_session_id()?;
+        self.find_session_mut(id)
+    }
+
+    fn most_recent_session_id(&self) -> Option<usize> {
+        self.sessions
+            .iter()
+            .max_by_key(|c| (c.session.history.updated_at, c.id))
+            .map(|c| c.id)
+    }
+
+    fn project_for_cwd(&self, cwd: &Path) -> Option<&Project> {
+        let norm = normalize_path(cwd);
+        self.projects
+            .iter()
+            .find(|p| normalize_path(&p.path) == norm)
+    }
+
+    fn sessions_for_project(&self, project: &Project) -> Vec<&Conversation> {
+        let target = normalize_path(&project.path);
+        let mut list: Vec<&Conversation> = self
+            .sessions
+            .iter()
+            .filter(|c| normalize_path(&c.session.history.cwd) == target)
+            .collect();
+        list.sort_by_key(|c| (Reverse(c.session.history.updated_at), Reverse(c.id)));
+        list
+    }
+
+    fn orphan_sessions(&self) -> Vec<&Conversation> {
+        let project_paths: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .map(|p| normalize_path(&p.path))
+            .collect();
+        let mut list: Vec<&Conversation> = self
+            .sessions
+            .iter()
+            .filter(|c| {
+                let norm = normalize_path(&c.session.history.cwd);
+                !project_paths.iter().any(|p| p == &norm)
+            })
+            .collect();
+        list.sort_by_key(|c| (Reverse(c.session.history.updated_at), Reverse(c.id)));
+        list
+    }
+
+    fn attention_for(list: &[&Conversation]) -> Option<ProjectAttention> {
+        list.iter()
+            .filter_map(|c| {
+                if !c.session.requests.is_empty() {
+                    Some(ProjectAttention::NeedsPermission)
+                } else if c.session.is_active() {
+                    Some(ProjectAttention::Running)
+                } else if c.unread {
+                    Some(ProjectAttention::Unread)
+                } else if matches!(c.session.phase, Phase::Disconnected(_)) {
+                    Some(ProjectAttention::Disconnected)
+                } else {
+                    None
+                }
+            })
+            .max()
+    }
+
+    fn visible_sidebar_session_ids(&self) -> Vec<usize> {
+        let mut ids = Vec::new();
+        for project in &self.projects {
+            if project.expanded {
+                ids.extend(self.sessions_for_project(project).into_iter().map(|c| c.id));
+            }
+        }
+        if self.orphans_expanded {
+            ids.extend(self.orphan_sessions().into_iter().map(|c| c.id));
+        }
+        ids
+    }
+
+    fn step_sidebar_session(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        let visible = self.visible_sidebar_session_ids();
+        if visible.is_empty() {
+            return false;
+        }
+        let next_idx = match self
+            .active_session_id()
+            .and_then(|id| visible.iter().position(|&v| v == id))
+        {
+            Some(pos) => (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize,
+            None => 0,
         };
-        let session = Session::create(store, agent, cwd.into(), title)?;
-        let index = self.sessions.len();
-        self.sessions.push(Conversation::new(index, session));
-        self.form.title.clear();
-        self.select(index, tx);
-        self.connect(index);
-        Ok(())
+        let target = visible[next_idx];
+        if self.active_session_id() == Some(target) {
+            return false;
+        }
+        self.select(target, tx);
+        tx.focus(format!("session-{target}"), false);
+        true
     }
 
-    fn connect(&mut self, index: usize) {
-        let session = &mut self.sessions[index].session;
-        let Some(agent) = self.agents.iter().find(|a| a.name == session.history.agent) else {
+    fn default_agent_for(&self, project: &Project) -> String {
+        if let Some(preferred) = &project.default_agent
+            && self.agents.iter().any(|a| &a.name == preferred)
+        {
+            return preferred.clone();
+        }
+        self.agents
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn has_agent(&self, name: &str) -> bool {
+        !name.is_empty() && self.agents.iter().any(|a| a.name == name)
+    }
+
+    fn save_projects(&mut self) {
+        if self.projects_load_failed {
+            return;
+        }
+        let Some(store) = &self.store else {
+            return;
+        };
+        if let Err(e) = store.save_projects(&self.projects) {
+            self.error = Some(format!("Cannot save projects.json: {e}"));
+        }
+    }
+
+    fn toggle_project(&mut self, project_id: &str) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.expanded = !project.expanded;
+            self.save_projects();
+        }
+    }
+
+    fn create_draft_in_project(&mut self, project_id: &str) -> Option<usize> {
+        let project = self.projects.iter().find(|p| p.id == project_id)?.clone();
+        let norm = normalize_path(&project.path);
+        // Reuse an untouched blank draft in the same project instead of stacking blanks.
+        if let Some(existing) = self.sessions.iter().find(|c| {
+            c.session.phase == Phase::Draft
+                && !c.session.is_persisted()
+                && c.session.history.auto_title
+                && c.draft.text.trim().is_empty()
+                && normalize_path(&c.session.history.cwd) == norm
+        }) {
+            return Some(existing.id);
+        }
+        let agent = self.default_agent_for(&project);
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let session = Session::draft(project.path.clone(), agent);
+        self.sessions.push(Conversation::new(id, session));
+        Some(id)
+    }
+
+    fn new_draft_in_project(&mut self, project_id: &str, tx: &mut Tx) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id)
+            && !project.expanded
+        {
+            project.expanded = true;
+            self.save_projects();
+        }
+        if let Some(id) = self.create_draft_in_project(project_id) {
+            self.select(id, tx);
+            tx.focus("draft", false);
+        }
+    }
+
+    fn new_session_shortcut(&mut self, tx: &mut Tx) {
+        let target_project = self
+            .active_session_id()
+            .and_then(|id| self.find_session(id))
+            .and_then(|c| self.project_for_cwd(&c.session.history.cwd))
+            .or_else(|| self.projects.first())
+            .map(|p| p.id.clone());
+        match target_project {
+            Some(project_id) => self.new_draft_in_project(&project_id, tx),
+            None => self.open_add_project_dialog(tx),
+        }
+    }
+
+    fn select(&mut self, id: usize, tx: &mut Tx) {
+        let Some(conv) = self.find_session_mut(id) else {
+            return;
+        };
+        conv.unread = false;
+        let transcript = conv.transcript.clone();
+        self.show(Page::Session(id));
+        tx.instant();
+        transcript.restore(tx);
+    }
+
+    fn open_add_project_dialog(&mut self, tx: &mut Tx) {
+        self.add_project_path = TextEdit::default();
+        self.add_project_name = TextEdit::default();
+        self.dialog_error = None;
+        self.folder_picker = None;
+        self.shell.overlays.open(DIALOG_ADD_PROJECT, tx);
+        tx.focus("add-project-path", false);
+    }
+
+    fn browse_project_folder(&mut self) {
+        if self.folder_picker.is_some() {
+            return;
+        }
+        let initial = {
+            let raw = self.add_project_path.text.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(expand_user_path(raw))
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        let wake = self.waker.clone();
+        self.folder_picker = Some(receiver);
+        self.dialog_error = None;
+        thread::spawn(move || {
+            let result = platform::pick_directory(initial.as_deref());
+            let _ = sender.send(result);
+            if let Some(w) = wake {
+                w();
+            }
+        });
+    }
+
+    fn confirm_add_project(&mut self, tx: &mut Tx) {
+        let Some(store) = &self.store else {
+            self.dialog_error = Some("No writable config directory".into());
+            return;
+        };
+        if self.projects_load_failed {
+            self.dialog_error = Some("Fix projects.json before adding projects".into());
+            return;
+        }
+        let canonical = match validate_new_project_dir(&self.add_project_path.text, &self.projects)
+        {
+            Ok(path) => path,
+            Err(err) => {
+                self.dialog_error = Some(err);
+                return;
+            }
+        };
+        let custom_name = self.add_project_name.text.trim();
+        let name = if custom_name.is_empty() {
+            project_name_from_path(&canonical)
+        } else {
+            custom_name.to_owned()
+        };
+        let project = Project {
+            id: next_project_id(&self.projects),
+            name,
+            path: canonical.clone(),
+            expanded: true,
+            default_agent: None,
+        };
+        if let Err(e) = store.projects() {
+            self.dialog_error = Some(format!("Check projects.json: {e}"));
+            return;
+        }
+        let mut updated = self.projects.clone();
+        updated.push(project.clone());
+        if let Err(e) = store.save_projects(&updated) {
+            self.dialog_error = Some(format!("Cannot save projects.json: {e}"));
+            return;
+        }
+        self.projects = updated;
+        self.dialog_error = None;
+        self.folder_picker = None;
+        self.shell.overlays.dismiss(tx);
+
+        // If saved sessions already exist for this directory, select the newest one;
+        // otherwise open a fresh draft session ready to prompt.
+        let existing_id = self.sessions_for_project(&project).first().map(|c| c.id);
+        match existing_id {
+            Some(id) => self.select(id, tx),
+            None => self.new_draft_in_project(&project.id, tx),
+        }
+    }
+
+    fn open_project_menu(&mut self, project_id: String, tx: &mut Tx) {
+        let anchor = format!("project-menu-{project_id}");
+        self.menu_target = Some(MenuTarget::Project(project_id));
+        self.shell
+            .overlays
+            .open_popover_at("project-menu", anchor, tx);
+    }
+
+    fn open_session_menu(&mut self, conv_id: usize, tx: &mut Tx) {
+        let anchor = format!("session-menu-{conv_id}");
+        self.menu_target = Some(MenuTarget::Session(conv_id));
+        self.shell
+            .overlays
+            .open_popover_at("session-menu", anchor, tx);
+    }
+
+    fn open_remove_project_dialog(&mut self, project_id: String, tx: &mut Tx) {
+        self.remove_project_target = Some(project_id);
+        self.dialog_error = None;
+        self.shell.overlays.open(DIALOG_REMOVE_PROJECT, tx);
+    }
+
+    fn confirm_remove_project(&mut self, tx: &mut Tx) {
+        let Some(project_id) = self.remove_project_target.clone() else {
+            return;
+        };
+        let Some(pos) = self.projects.iter().position(|p| p.id == project_id) else {
+            self.shell.overlays.dismiss(tx);
+            return;
+        };
+        let project = self.projects[pos].clone();
+        let target_path = normalize_path(&project.path);
+
+        // Stop any live agent processes in this project and discard unsent drafts.
+        // Saved transcripts remain untouched on disk and accessible under Other sessions.
+        let mut discarded_ids = Vec::new();
+        for conv in &mut self.sessions {
+            if normalize_path(&conv.session.history.cwd) == target_path {
+                if !conv.session.is_persisted() && conv.session.phase == Phase::Draft {
+                    discarded_ids.push(conv.id);
+                } else {
+                    conv.session.stop();
+                }
+            }
+        }
+        self.sessions.retain(|c| !discarded_ids.contains(&c.id));
+        self.projects.remove(pos);
+        self.save_projects();
+
+        if let Some(active) = self.active_session_id()
+            && discarded_ids.contains(&active)
+        {
+            self.page = self
+                .most_recent_session_id()
+                .map(Page::Session)
+                .unwrap_or(Page::Empty);
+        }
+        self.remove_project_target = None;
+        self.shell.overlays.dismiss(tx);
+    }
+
+    fn open_rename_dialog(&mut self, conv_id: usize, tx: &mut Tx) {
+        let Some(title) = self
+            .find_session(conv_id)
+            .map(|c| c.session.history.title.clone())
+        else {
+            return;
+        };
+        self.rename_target = Some(conv_id);
+        self.rename_input = TextEdit::new(title);
+        self.dialog_error = None;
+        self.shell.overlays.open(DIALOG_RENAME_SESSION, tx);
+        tx.focus("rename-session-input", false);
+    }
+
+    fn confirm_rename(&mut self, tx: &mut Tx) {
+        let Some(conv_id) = self.rename_target else {
+            return;
+        };
+        let new_title = self.rename_input.text.clone();
+        let Some(conv) = self.find_session_mut(conv_id) else {
+            self.shell.overlays.dismiss(tx);
+            return;
+        };
+        match conv.session.rename(&new_title) {
+            Ok(()) => {
+                self.rename_target = None;
+                self.dialog_error = None;
+                self.shell.overlays.dismiss(tx);
+            }
+            Err(err) => {
+                self.dialog_error = Some(err);
+            }
+        }
+    }
+
+    fn open_delete_dialog(&mut self, conv_id: usize, tx: &mut Tx) {
+        if self.find_session(conv_id).is_none() {
+            return;
+        }
+        self.delete_target = Some(conv_id);
+        self.dialog_error = None;
+        self.shell.overlays.open(DIALOG_DELETE_SESSION, tx);
+    }
+
+    fn confirm_delete(&mut self, tx: &mut Tx) {
+        let Some(conv_id) = self.delete_target else {
+            return;
+        };
+        let Some(pos) = self.sessions.iter().position(|c| c.id == conv_id) else {
+            self.shell.overlays.dismiss(tx);
+            return;
+        };
+        let deleted_cwd = normalize_path(&self.sessions[pos].session.history.cwd);
+        if let Some(store) = &self.store {
+            if let Err(err) = self.sessions[pos].session.stop_and_delete(store) {
+                self.dialog_error = Some(err);
+                return;
+            }
+        } else {
+            self.sessions[pos].session.stop();
+        }
+        self.sessions.remove(pos);
+
+        if self.active_session_id() == Some(conv_id) {
+            // Prefer another session in the same project, then any remaining session.
+            let next = self
+                .sessions
+                .iter()
+                .filter(|c| normalize_path(&c.session.history.cwd) == deleted_cwd)
+                .max_by_key(|c| (c.session.history.updated_at, c.id))
+                .map(|c| c.id)
+                .or_else(|| self.most_recent_session_id());
+            match next {
+                Some(id) => self.select(id, tx),
+                None => self.show(Page::Empty),
+            }
+        }
+        self.delete_target = None;
+        self.dialog_error = None;
+        self.shell.overlays.dismiss(tx);
+    }
+
+    fn set_draft_agent(&mut self, conv_id: usize, agent_name: String) {
+        if let Some(conv) = self.find_session_mut(conv_id)
+            && let Err(e) = conv.session.set_agent(agent_name)
+        {
+            self.error = Some(e);
+        }
+    }
+
+    fn connect(&mut self, conv_id: usize) {
+        let agent_name = match self.find_session(conv_id) {
+            Some(c) => c.session.history.agent.clone(),
+            None => return,
+        };
+        let Some(agent) = self.agents.iter().find(|a| a.name == agent_name).cloned() else {
             self.error = Some(format!(
-                "Configure {} in Settings to resume this session.",
-                session.history.agent
+                "Configure {agent_name} in Settings to resume this session."
             ));
             return;
         };
         let wake = self.waker.clone();
         self.error = None;
-        session.connect(agent, move || {
-            if let Some(w) = &wake {
-                w()
-            }
-        });
+        if let Some(conv) = self.find_session_mut(conv_id) {
+            conv.session.connect(&agent, move || {
+                if let Some(w) = &wake {
+                    w()
+                }
+            });
+        }
     }
 
     fn poll(&mut self, _: f64, _: &mut Tx) -> bool {
         let mut changed = false;
+
+        if let Some(picker) = &self.folder_picker {
+            match picker.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.add_project_path = TextEdit::new(path.to_string_lossy().into_owned());
+                    self.dialog_error = None;
+                    self.folder_picker = None;
+                    changed = true;
+                }
+                Ok(Ok(None)) => {
+                    self.folder_picker = None;
+                    changed = true;
+                }
+                Ok(Err(err)) => {
+                    self.dialog_error = Some(err);
+                    self.folder_picker = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_picker = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let active = self.active_session_id();
         for conversation in &mut self.sessions {
-            if conversation.session.poll() {
+            let outcome = conversation.session.poll();
+            if outcome.changed {
+                if let Some(prompt) = conversation.session.take_failed_prompt()
+                    && conversation.draft.text.trim().is_empty()
+                {
+                    conversation.draft = TextEdit::new(&prompt);
+                }
                 conversation.project();
+                if active != Some(conversation.id)
+                    && (outcome.completed_turn || outcome.failed || outcome.permission_requested)
+                {
+                    conversation.unread = true;
+                }
                 changed = true;
             }
         }
         changed
     }
 
-    fn current_mut(&mut self) -> &mut Conversation {
-        let Page::Session(index) = self.page else {
-            unreachable!("only conversation pages have a composer")
-        };
-        &mut self.sessions[index]
-    }
     fn submit(&mut self, tx: &mut Tx) {
-        let thread = self.current_mut();
-        if thread.draft.text.trim().is_empty() || thread.session.phase != Phase::Ready {
+        let Some(conv_id) = self.active_session_id() else {
+            return;
+        };
+        let (phase, text, agent_name) = match self.find_session(conv_id) {
+            Some(c) => (
+                c.session.phase == Phase::Draft,
+                c.draft.text.clone(),
+                c.session.history.agent.clone(),
+            ),
+            None => return,
+        };
+        if text.trim().is_empty() {
             return;
         }
-        match thread.session.prompt(&thread.draft.text) {
+
+        if phase {
+            let Some(store) = self.store.as_ref() else {
+                self.error = Some("No writable config directory".into());
+                return;
+            };
+            let agent = self
+                .agents
+                .iter()
+                .find(|a| a.name == agent_name)
+                .or_else(|| self.agents.first())
+                .cloned();
+            let Some(agent) = agent else {
+                self.error = Some("Add an agent in Settings to start a session.".into());
+                return;
+            };
+            let wake = self.waker.clone();
+            let Some(conv) = self.sessions.iter_mut().find(|c| c.id == conv_id) else {
+                return;
+            };
+            if conv.session.history.agent != agent.name {
+                let _ = conv.session.set_agent(agent.name.clone());
+            }
+            match conv
+                .session
+                .start_with_prompt(store, &agent, &text, move || {
+                    if let Some(w) = &wake {
+                        w()
+                    }
+                }) {
+                Ok(()) => {
+                    if let Some(failed) = conv.session.take_failed_prompt() {
+                        conv.draft = TextEdit::new(&failed);
+                    } else {
+                        conv.draft.clear();
+                    }
+                    conv.project();
+                    conv.transcript.latest(tx);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+            return;
+        }
+
+        let Some(conv) = self.find_session_mut(conv_id) else {
+            return;
+        };
+        if conv.session.phase != Phase::Ready {
+            return;
+        }
+        match conv.session.prompt(&text) {
             Ok(()) => {
-                thread.draft.clear();
-                thread.project();
-                thread.transcript.latest(tx);
+                conv.draft.clear();
+                conv.project();
+                conv.transcript.latest(tx);
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -197,6 +822,7 @@ fn spec() -> rune::AppSpec<App> {
     spec.poll = Some(App::poll);
     spec
 }
+
 pub fn run() {
     let app = App::new();
     let mode = app.rendering.saved().cpu_first();
