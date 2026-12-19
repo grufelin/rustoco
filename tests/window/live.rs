@@ -48,6 +48,7 @@ fn live_window() {
     window.wait("project-proj-1", |_| true);
     window.wait("session-0", |_| true);
     window.wait("draft-agent-0", |_| true);
+    window.wait("composer-agent", |_| true);
     window.wait("phase", |e| e["text"] == "Draft");
     prompt(&window, FIRST_PROMPT);
     wait_text(&window, FIRST_PROMPT);
@@ -60,6 +61,11 @@ fn live_window() {
     prompt(&window, SECOND_PROMPT);
     wait_text(&window, SECOND_REPLY);
     window.wait("phase", |e| e["text"] == "Ready");
+    window.wait("composer-config-model", |e| e["label"] == "Model: Fast");
+    window.wait("composer-config-mode", |e| e["label"] == "Mode: Code");
+    window.tap("composer-config-model");
+    window.tap("composer-config-option-1");
+    window.wait("composer-config-model", |e| e["label"] == "Model: Smart");
     let plan_header = window.find("Tasks 2/2", |e| {
         e["key"].as_str().is_some_and(|k| k.starts_with("trace-")) && e["label"] == "Tasks 2/2"
     });
@@ -137,14 +143,17 @@ fn live_window() {
     });
     window.tap(original["key"].as_str().unwrap());
     window.wait("phase", |e| e["text"] == "Saved");
+    window.wait("composer-saved-config-model", |_| true);
     wait_text(&window, APPROVED_REPLY);
     window.tap("resume");
     window.wait("phase", |e| e["text"] == "Ready");
+    window.wait("composer-config-model", |_| true);
     prompt(&window, RESUME_PROMPT);
     wait_text(&window, RESUMED_REPLY);
     window.wait("phase", |e| e["text"] == "Ready");
     window.tap("disconnect");
     window.wait("phase", |e| e["text"] == "Saved");
+    window.wait("composer-saved-config-model", |_| true);
     window.wait("resume", |_| true);
     wait_text(&window, RESUMED_REPLY);
 }
@@ -203,22 +212,77 @@ fn fixture_agent() {
     send(json!({"id": initialize["id"], "result": {
         "protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
     }}));
+    let mut model = "fast".to_owned();
+    let mut mode = "code".to_owned();
+    let config_options = |model: &str, mode: &str| {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": model,
+                "options": [
+                    { "value": "fast", "name": "Fast" },
+                    { "value": "smart", "name": "Smart" },
+                ],
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": mode,
+                "options": [
+                    { "value": "code", "name": "Code" },
+                    { "value": "plan", "name": "Plan" },
+                ],
+            },
+        ])
+    };
     let open = read();
     assert_eq!(open["params"]["cwd"], json!(env::current_dir().unwrap()));
     let resumed = open["method"] == "session/resume";
     let session = if resumed {
         let id = fs::read_to_string(config.join("resume-id")).unwrap();
         assert_eq!(open["params"]["sessionId"], id);
-        send(json!({"id": open["id"], "result": {}}));
+        send(json!({
+            "id": open["id"],
+            "result": { "configOptions": config_options(&model, &mode) },
+        }));
         id
     } else {
         assert_eq!(open["method"], "session/new");
         let id = format!("window-session-{}", std::process::id());
-        send(json!({"id": open["id"], "result": {"sessionId": id}}));
+        send(json!({
+            "id": open["id"],
+            "result": {
+                "sessionId": id,
+                "configOptions": config_options(&model, &mode),
+            },
+        }));
         id
     };
 
-    let prompt = read();
+    let prompt = loop {
+        let msg = read();
+        if msg["method"] == "session/set_config_option" {
+            match (
+                msg["params"]["configId"].as_str(),
+                msg["params"]["value"].as_str(),
+            ) {
+                (Some("model"), Some(v)) => model = v.to_owned(),
+                (Some("mode"), Some(v)) => mode = v.to_owned(),
+                _ => {}
+            }
+            send(json!({
+                "id": msg["id"],
+                "result": { "configOptions": config_options(&model, &mode) },
+            }));
+            continue;
+        }
+        break msg;
+    };
     assert_eq!(prompt["method"], "session/prompt");
     assert_eq!(prompt["params"]["sessionId"], session);
     let reply = |text: &str| {
@@ -326,8 +390,23 @@ fn fixture_agent() {
         (_, text) => panic!("unexpected fixture prompt {text:?}, resumed={resumed}"),
     };
     send(json!({"id": prompt["id"], "result": {"stopReason": reason}}));
-    assert!(
-        input.next().is_none(),
-        "unexpected command after fixture turn"
-    );
+    while let Some(line) = input.next() {
+        let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        assert_eq!(
+            msg["method"], "session/set_config_option",
+            "unexpected command after fixture turn: {msg}"
+        );
+        match (
+            msg["params"]["configId"].as_str(),
+            msg["params"]["value"].as_str(),
+        ) {
+            (Some("model"), Some(v)) => model = v.to_owned(),
+            (Some("mode"), Some(v)) => mode = v.to_owned(),
+            _ => {}
+        }
+        send(json!({
+            "id": msg["id"],
+            "result": { "configOptions": config_options(&model, &mode) },
+        }));
+    }
 }
