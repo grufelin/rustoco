@@ -50,6 +50,12 @@ impl Appearance {
         self.scheme = scheme;
         self.refresh();
     }
+    /// Set the initial color scheme before a `Tx` is available (e.g. during app startup).
+    /// Pair with `rune::App::color_scheme` so native window chrome matches at launch.
+    pub fn set_initial_scheme(&mut self, scheme: ColorScheme) {
+        self.scheme = scheme;
+        self.refresh();
+    }
     /// Logical points before the user's system text scale. None restores theme size.
     pub fn set_base_size(&mut self, points: Option<f32>) {
         self.base = points.filter(|v| v.is_finite() && *v > 0.);
