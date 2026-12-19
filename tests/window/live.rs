@@ -122,7 +122,21 @@ fn live_window() {
     window.tap("cancel");
     window.wait("phase", |e| e["text"] == "Ready");
     window.tap("settings");
+    window.wait("theme-dark", |_| true);
+    window.wait("settings-restart-note", |_| true);
     window.wait("save-agent", |_| true);
+    window.tap("theme-dark");
+    window.tap("text-size-inc");
+    window.wait("text-size-value", |e| e["text"] == "17 px");
+    window.tap("reduced-motion");
+    window.tap("agent-test-0");
+    window.wait("agent-probe-0", |e| {
+        e["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Connected (ACP v1"))
+    });
+    window.tap("settings-back");
+    window.wait("phase", |e| e["text"] == "Ready");
 
     // Reuse the on-disk configuration and transcripts after stopping the original app.
     fs::write(config.join("resume-id"), original_id).unwrap();
@@ -134,6 +148,10 @@ fn live_window() {
     let window = Window::launch_with(&[], home);
     window.wait("project-proj-1", |_| true);
     window.wait("session-1", |_| true);
+    // Verify saved appearance preferences survived restart.
+    window.tap("settings");
+    window.wait("text-size-value", |e| e["text"] == "17 px");
+    window.tap("settings-back");
     let original = window.find(FIRST_PROMPT, |e| {
         e["key"]
             .as_str()
@@ -211,7 +229,13 @@ fn fixture_agent() {
     }
     let config = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap()).join("rustoco");
     let mut input = io::stdin().lock().lines();
-    let mut read = || serde_json::from_str::<Value>(&input.next().unwrap().unwrap()).unwrap();
+    let mut try_read = || {
+        input
+            .next()
+            .transpose()
+            .unwrap()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+    };
     // Keep libtest output off the ACP pipe.
     let mut output = fs::OpenOptions::new()
         .write(true)
@@ -221,7 +245,7 @@ fn fixture_agent() {
         message["jsonrpc"] = json!("2.0");
         writeln!(output, "{message}").unwrap();
     };
-    let initialize = read();
+    let initialize = try_read().unwrap();
     assert_eq!(initialize["method"], "initialize");
     send(json!({"id": initialize["id"], "result": {
         "protocolVersion": 1,
@@ -258,7 +282,9 @@ fn fixture_agent() {
             },
         ])
     };
-    let open = read();
+    let Some(open) = try_read() else {
+        return;
+    };
     assert_eq!(open["params"]["cwd"], json!(env::current_dir().unwrap()));
     let resumed = open["method"] == "session/resume";
     let session = if resumed {
@@ -294,7 +320,7 @@ fn fixture_agent() {
     }}));
 
     let prompt = loop {
-        let msg = read();
+        let msg = try_read().unwrap();
         if msg["method"] == "session/set_config_option" {
             match (
                 msg["params"]["configId"].as_str(),
@@ -349,14 +375,14 @@ fn fixture_agent() {
                     ],
                 }}),
             );
-            let permission = read();
+            let permission = try_read().unwrap();
             assert_eq!(permission["id"], "permission");
             assert_eq!(
                 permission["result"]["outcome"],
                 json!({"outcome": "selected", "optionId": "allow"})
             );
             send(reply(" and was approved"));
-            let cancel = read();
+            let cancel = try_read().unwrap();
             assert_eq!(cancel["method"], "session/cancel");
             assert_eq!(cancel["params"]["sessionId"], session);
             "cancelled"
