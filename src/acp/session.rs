@@ -4,8 +4,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Event, PermissionOption, PermissionOptionKind, PermissionRequest, PlanEntry, ToolContent,
-    ToolLocation, ToolUpdate,
+    ConfigChoice, ConfigOption, ConfigOptionSource, Event, PermissionOption, PermissionOptionKind,
+    PermissionRequest, PlanEntry, ToolContent, ToolLocation, ToolUpdate,
 };
 
 pub(super) struct Session {
@@ -27,7 +27,31 @@ enum Phase {
     Ready {
         session_id: String,
         turn: Option<Turn>,
+        pending_configs: Vec<PendingConfig>,
     },
+}
+
+enum PendingConfigKind {
+    ConfigOption,
+    LegacyMode,
+    LegacyModel,
+}
+
+impl PendingConfigKind {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::ConfigOption => "session/set_config_option",
+            Self::LegacyMode => "session/set_mode",
+            Self::LegacyModel => "session/set_model",
+        }
+    }
+}
+
+struct PendingConfig {
+    request_id: i64,
+    config_id: String,
+    value: String,
+    kind: PendingConfigKind,
 }
 
 struct Turn {
@@ -69,7 +93,10 @@ impl Session {
     }
 
     pub(super) fn prompt(&mut self, text: &str) -> Result<(), String> {
-        let Phase::Ready { session_id, turn } = &mut self.phase else {
+        let Phase::Ready {
+            session_id, turn, ..
+        } = &mut self.phase
+        else {
             return Err("ACP session is still opening".into());
         };
         if turn.is_some() {
@@ -91,7 +118,10 @@ impl Session {
     }
 
     pub(super) fn cancel(&mut self) -> Result<(), String> {
-        let Phase::Ready { session_id, turn } = &mut self.phase else {
+        let Phase::Ready {
+            session_id, turn, ..
+        } = &mut self.phase
+        else {
             return Err("ACP session is still opening".into());
         };
         if let Some(turn) = turn
@@ -105,6 +135,91 @@ impl Session {
             turn.cancelling = true;
             turn.cancel_permissions(&self.rpc)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn set_config_option(&mut self, config_id: &str, value: &str) -> Result<(), String> {
+        let Phase::Ready {
+            session_id,
+            turn,
+            pending_configs,
+        } = &mut self.phase
+        else {
+            return Err("ACP session is still opening".into());
+        };
+        if turn.is_some() {
+            return Err("Cannot change configuration while a prompt is running".into());
+        }
+        let request_id = self.rpc.request(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+        )?;
+        pending_configs.push(PendingConfig {
+            request_id,
+            config_id: config_id.to_owned(),
+            value: value.to_owned(),
+            kind: PendingConfigKind::ConfigOption,
+        });
+        Ok(())
+    }
+
+    pub(super) fn set_mode(&mut self, mode_id: &str) -> Result<(), String> {
+        let Phase::Ready {
+            session_id,
+            turn,
+            pending_configs,
+        } = &mut self.phase
+        else {
+            return Err("ACP session is still opening".into());
+        };
+        if turn.is_some() {
+            return Err("Cannot change mode while a prompt is running".into());
+        }
+        let request_id = self.rpc.request(
+            "session/set_mode",
+            json!({
+                "sessionId": session_id,
+                "modeId": mode_id,
+            }),
+        )?;
+        pending_configs.push(PendingConfig {
+            request_id,
+            config_id: "mode".into(),
+            value: mode_id.to_owned(),
+            kind: PendingConfigKind::LegacyMode,
+        });
+        Ok(())
+    }
+
+    pub(super) fn set_model(&mut self, model_id: &str) -> Result<(), String> {
+        let Phase::Ready {
+            session_id,
+            turn,
+            pending_configs,
+        } = &mut self.phase
+        else {
+            return Err("ACP session is still opening".into());
+        };
+        if turn.is_some() {
+            return Err("Cannot change model while a prompt is running".into());
+        }
+        let request_id = self.rpc.request(
+            "session/set_model",
+            json!({
+                "sessionId": session_id,
+                "modelId": model_id,
+            }),
+        )?;
+        pending_configs.push(PendingConfig {
+            request_id,
+            config_id: "model".into(),
+            value: model_id.to_owned(),
+            kind: PendingConfigKind::LegacyModel,
+        });
         Ok(())
     }
 
@@ -222,11 +337,77 @@ impl Session {
                         .ok_or("ACP session/new returned no sessionId")?
                         .to_owned(),
                 };
+                let config_options = parse_session_config(result);
+                if !config_options.is_empty() {
+                    events.push(Event::ConfigOptions(config_options));
+                }
                 events.push(Event::Ready(session_id.clone()));
                 self.phase = Phase::Ready {
                     session_id,
                     turn: None,
+                    pending_configs: Vec::new(),
                 };
+            }
+            Phase::Ready {
+                pending_configs, ..
+            } if pending_configs.iter().any(|p| p.request_id == id) => {
+                let pos = pending_configs
+                    .iter()
+                    .position(|p| p.request_id == id)
+                    .unwrap();
+                let pending = pending_configs.remove(pos);
+                let method = pending.kind.method();
+                match rpc_result_allow_null(message, method) {
+                    Ok(result) => match pending.kind {
+                        PendingConfigKind::ConfigOption => {
+                            let options = result
+                                .get("configOptions")
+                                .and_then(parse_config_options_array);
+                            let value = options
+                                .as_ref()
+                                .and_then(|opts| opts.iter().find(|o| o.id == pending.config_id))
+                                .map(|o| o.current_value.clone())
+                                .unwrap_or(pending.value);
+                            events.push(Event::ConfigChanged {
+                                config_id: pending.config_id,
+                                value,
+                                options,
+                            });
+                        }
+                        PendingConfigKind::LegacyMode => {
+                            let value = result
+                                .get("currentModeId")
+                                .or_else(|| result.get("modeId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or(pending.value);
+                            events.push(Event::ConfigChanged {
+                                config_id: pending.config_id,
+                                value,
+                                options: None,
+                            });
+                        }
+                        PendingConfigKind::LegacyModel => {
+                            let value = result
+                                .get("currentModelId")
+                                .or_else(|| result.get("modelId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or(pending.value);
+                            events.push(Event::ConfigChanged {
+                                config_id: pending.config_id,
+                                value,
+                                options: None,
+                            });
+                        }
+                    },
+                    Err(error) => {
+                        events.push(Event::ConfigError {
+                            config_id: pending.config_id,
+                            message: error,
+                        });
+                    }
+                }
             }
             Phase::Ready { turn, .. }
                 if turn.as_ref().is_some_and(|turn| turn.request_id == id) =>
@@ -279,6 +460,7 @@ impl Session {
         let Phase::Ready {
             session_id,
             turn: Some(turn),
+            ..
         } = &mut self.phase
         else {
             return self
@@ -388,6 +570,249 @@ fn rpc_result<'a>(message: &'a Value, method: &str) -> Result<&'a Value, String>
         .ok_or_else(|| format!("ACP {method} returned an invalid result"))
 }
 
+fn rpc_result_allow_null<'a>(message: &'a Value, method: &str) -> Result<&'a Value, String> {
+    if let Some(error) = message.get("error") {
+        let description = error["message"]
+            .as_str()
+            .unwrap_or("invalid JSON-RPC error");
+        return Err(match error["code"].as_i64() {
+            Some(code) => format!("ACP {method}: {description} ({code})"),
+            None => format!("ACP {method}: {description}"),
+        });
+    }
+    message
+        .get("result")
+        .filter(|result| result.is_object() || result.is_null())
+        .ok_or_else(|| format!("ACP {method} returned an invalid result"))
+}
+
+pub(super) fn parse_session_config(result: &Value) -> Vec<ConfigOption> {
+    let mut options = result
+        .get("configOptions")
+        .and_then(parse_config_options_array)
+        .unwrap_or_default();
+    if !options
+        .iter()
+        .any(|o| o.effective_category() == Some("model"))
+        && let Some(models) = parse_legacy_models(result)
+    {
+        options.push(models);
+    }
+    if !options
+        .iter()
+        .any(|o| o.effective_category() == Some("mode"))
+        && let Some(modes) = parse_legacy_modes(result)
+    {
+        options.push(modes);
+    }
+    options
+}
+
+pub(super) fn parse_config_options_array(value: &Value) -> Option<Vec<ConfigOption>> {
+    let items = value.as_array()?;
+    let mut options = Vec::new();
+    for entry in items {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Some(kind) = entry.get("type").and_then(Value::as_str)
+            && kind != "select"
+        {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let category = entry
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let current_value = entry
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let choices = parse_config_choices(entry.get("options"));
+        if choices.is_empty() && current_value.is_empty() {
+            continue;
+        }
+        options.push(ConfigOption {
+            id: id.to_owned(),
+            name,
+            description,
+            category,
+            current_value,
+            choices,
+            source: ConfigOptionSource::ConfigOption,
+        });
+    }
+    Some(options)
+}
+
+fn parse_config_choices(raw: Option<&Value>) -> Vec<ConfigChoice> {
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut choices = Vec::new();
+    for item in items {
+        if let Some(group_items) = item.get("options").and_then(Value::as_array) {
+            let group_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("group").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            for opt in group_items {
+                if let Some(choice) = parse_single_choice(opt, group_name.clone()) {
+                    choices.push(choice);
+                }
+            }
+        } else if let Some(choice) = parse_single_choice(item, None) {
+            choices.push(choice);
+        }
+    }
+    choices
+}
+
+fn parse_single_choice(entry: &Value, group: Option<String>) -> Option<ConfigChoice> {
+    let value = entry
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(value)
+        .to_owned();
+    let description = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    Some(ConfigChoice {
+        value: value.to_owned(),
+        name,
+        description,
+        group,
+    })
+}
+
+fn parse_legacy_models(result: &Value) -> Option<ConfigOption> {
+    let models = result.get("models")?.as_object()?;
+    let current = models
+        .get("currentModelId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let choices: Vec<ConfigChoice> = models
+        .get("availableModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let value = entry
+                .get("modelId")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(value)
+                .to_owned();
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            Some(ConfigChoice {
+                value: value.to_owned(),
+                name,
+                description,
+                group: None,
+            })
+        })
+        .collect();
+    if choices.is_empty() && current.is_empty() {
+        return None;
+    }
+    Some(ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: Some("model".into()),
+        current_value: current,
+        choices,
+        source: ConfigOptionSource::LegacyModel,
+    })
+}
+
+fn parse_legacy_modes(result: &Value) -> Option<ConfigOption> {
+    let modes = result.get("modes")?.as_object()?;
+    let current = modes
+        .get("currentModeId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let choices: Vec<ConfigChoice> = modes
+        .get("availableModes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let value = entry
+                .get("id")
+                .or_else(|| entry.get("modeId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(value)
+                .to_owned();
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            Some(ConfigChoice {
+                value: value.to_owned(),
+                name,
+                description,
+                group: None,
+            })
+        })
+        .collect();
+    if choices.is_empty() && current.is_empty() {
+        return None;
+    }
+    Some(ConfigOption {
+        id: "mode".into(),
+        name: "Mode".into(),
+        description: None,
+        category: Some("mode".into()),
+        current_value: current,
+        choices,
+        source: ConfigOptionSource::LegacyMode,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PermissionWire {
@@ -462,6 +887,16 @@ pub(super) fn update_event(update: &Value) -> Option<Event> {
             text_content(&update["content"]).map(|text| Event::Thought(text.to_owned()))
         }
         "plan" | "plan_update" => plan_entries(update).map(Event::Plan),
+        "config_option_update" => update
+            .get("configOptions")
+            .and_then(parse_config_options_array)
+            .map(Event::ConfigOptions),
+        "current_mode_update" => update
+            .get("currentModeId")
+            .or_else(|| update.get("modeId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|mode_id| Event::CurrentMode(mode_id.to_owned())),
         "tool_call" | "tool_call_update" => Some(Event::Tool(ToolUpdate {
             id: update["toolCallId"].as_str()?.to_owned(),
             title: update["title"].as_str().map(str::to_owned),

@@ -100,9 +100,81 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigOptionSource {
+    ConfigOption,
+    LegacyMode,
+    LegacyModel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub current_value: String,
+    pub choices: Vec<ConfigChoice>,
+    pub source: ConfigOptionSource,
+}
+
+impl ConfigOption {
+    pub fn effective_category(&self) -> Option<&str> {
+        if let Some(cat) = self.category.as_deref()
+            && !cat.is_empty()
+        {
+            return Some(cat);
+        }
+        match self.source {
+            ConfigOptionSource::LegacyModel => Some("model"),
+            ConfigOptionSource::LegacyMode => Some("mode"),
+            ConfigOptionSource::ConfigOption => match self.id.as_str() {
+                "model" => Some("model"),
+                "mode" => Some("mode"),
+                "thought_level" => Some("thought_level"),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn current_choice(&self) -> Option<&ConfigChoice> {
+        self.choices.iter().find(|c| c.value == self.current_value)
+    }
+
+    pub fn current_label(&self) -> &str {
+        self.current_choice()
+            .map(|c| c.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.current_value)
+    }
+
+    pub fn has_value(&self, value: &str) -> bool {
+        self.choices.iter().any(|c| c.value == value)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Ready(String),
+    ConfigOptions(Vec<ConfigOption>),
+    ConfigChanged {
+        config_id: String,
+        value: String,
+        options: Option<Vec<ConfigOption>>,
+    },
+    CurrentMode(String),
+    ConfigError {
+        config_id: String,
+        message: String,
+    },
     Text(String),
     Thought(String),
     Plan(Vec<PlanEntry>),
@@ -350,6 +422,20 @@ impl Client {
     pub fn answer(&mut self, id: Value, option: Option<&str>) -> Result<(), String> {
         self.connection
             .command(|session| session.answer(&id, option))
+    }
+
+    pub fn set_config_option(&mut self, config_id: &str, value: &str) -> Result<(), String> {
+        self.connection
+            .command(|session| session.set_config_option(config_id, value))
+    }
+
+    pub fn set_mode(&mut self, mode_id: &str) -> Result<(), String> {
+        self.connection.command(|session| session.set_mode(mode_id))
+    }
+
+    pub fn set_model(&mut self, model_id: &str) -> Result<(), String> {
+        self.connection
+            .command(|session| session.set_model(model_id))
     }
 }
 

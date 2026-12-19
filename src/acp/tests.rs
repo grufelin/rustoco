@@ -383,6 +383,7 @@ fn session_restores_history_without_duplicating_agent_replay() {
         messages: vec![Message::Assistant("existing history".into())],
         auto_title: false,
         updated_at: 0,
+        config: vec![],
     };
     let path = store.create(&history).unwrap();
     let mut session = Session::restore(path, history);
@@ -548,7 +549,7 @@ fn decodes_rich_tool_calls_diffs_partial_patches_and_ignores_unknowns() {
 
     // Unknown update kinds, unknown tool kinds/statuses, and unknown content blocks are safe.
     assert_eq!(
-        session::update_event(&json!({ "sessionUpdate": "current_mode_update", "modeId": "code" })),
+        session::update_event(&json!({ "sessionUpdate": "future_custom_update", "value": 1 })),
         None
     );
     assert_eq!(
@@ -813,4 +814,350 @@ fn captures_stderr_on_crash_resume_failure_and_noisy_output_without_deadlock() {
         "stderr snapshot exceeded bound: {} bytes",
         captured.len()
     );
+}
+
+#[test]
+fn parses_flat_grouped_and_legacy_session_config_shapes() {
+    // 1. Standard configOptions with grouped models, flat mode, flat thought_level,
+    // plus unsupported non-select type ignored cleanly.
+    let standard = session::parse_session_config(&json!({
+        "sessionId": "s-1",
+        "configOptions": [
+            {
+                "id": "model",
+                "name": "Model",
+                "description": "Select the LLM model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "claude-sonnet",
+                "options": [
+                    {
+                        "group": "anthropic",
+                        "name": "Anthropic",
+                        "options": [
+                            { "value": "claude-sonnet", "name": "Claude Sonnet", "description": "Balanced" },
+                            { "value": "claude-opus", "name": "Claude Opus" }
+                        ]
+                    },
+                    {
+                        "group": "openai",
+                        "name": "OpenAI",
+                        "options": [
+                            { "value": "gpt-5", "name": "GPT-5" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "code",
+                "options": [
+                    { "value": "ask", "name": "Ask", "description": "Read-only answers" },
+                    { "value": "code", "name": "Code", "description": "Edit files" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Reasoning",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            },
+            {
+                "id": "future_toggle",
+                "name": "Future toggle",
+                "type": "boolean",
+                "currentValue": "true"
+            }
+        ]
+    }));
+    assert_eq!(standard.len(), 3);
+    assert_eq!(standard[0].id, "model");
+    assert_eq!(standard[0].source, ConfigOptionSource::ConfigOption);
+    assert_eq!(standard[0].current_label(), "Claude Sonnet");
+    assert_eq!(standard[0].choices.len(), 3);
+    assert_eq!(standard[0].choices[0].group.as_deref(), Some("Anthropic"));
+    assert_eq!(standard[0].choices[2].group.as_deref(), Some("OpenAI"));
+    assert_eq!(standard[1].id, "mode");
+    assert_eq!(standard[1].choices[0].group, None);
+    assert_eq!(standard[2].effective_category(), Some("thought_level"));
+
+    // 2. Legacy models and modes shapes.
+    let legacy = session::parse_session_config(&json!({
+        "sessionId": "s-2",
+        "models": {
+            "currentModelId": "o3",
+            "availableModels": [
+                { "modelId": "o3", "name": "o3", "description": "Reasoning" },
+                { "modelId": "gpt-4.1", "name": "GPT-4.1" }
+            ]
+        },
+        "modes": {
+            "currentModeId": "architect",
+            "availableModes": [
+                { "id": "code", "name": "Code" },
+                { "id": "architect", "name": "Architect", "description": "Plan first" }
+            ]
+        }
+    }));
+    assert_eq!(legacy.len(), 2);
+    assert_eq!(legacy[0].id, "model");
+    assert_eq!(legacy[0].source, ConfigOptionSource::LegacyModel);
+    assert_eq!(legacy[0].current_value, "o3");
+    assert_eq!(legacy[0].choices.len(), 2);
+    assert_eq!(legacy[1].id, "mode");
+    assert_eq!(legacy[1].source, ConfigOptionSource::LegacyMode);
+    assert_eq!(legacy[1].current_value, "architect");
+    assert_eq!(legacy[1].current_label(), "Architect");
+
+    // 3. Mixed configOptions + legacy avoids duplicating category already covered by configOptions.
+    let mixed = session::parse_session_config(&json!({
+        "configOptions": [
+            {
+                "id": "llm_model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "m1",
+                "options": [{ "value": "m1", "name": "M1" }]
+            }
+        ],
+        "models": {
+            "currentModelId": "legacy-m",
+            "availableModels": [{ "modelId": "legacy-m", "name": "Legacy M" }]
+        },
+        "modes": {
+            "currentModeId": "plan",
+            "availableModes": [{ "id": "plan", "name": "Plan" }]
+        }
+    }));
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0].id, "llm_model");
+    assert_eq!(mixed[0].source, ConfigOptionSource::ConfigOption);
+    assert_eq!(mixed[1].id, "mode");
+    assert_eq!(mixed[1].source, ConfigOptionSource::LegacyMode);
+}
+
+#[test]
+fn decodes_config_option_and_current_mode_updates() {
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": "plan"
+        })),
+        Some(Event::CurrentMode("plan".into()))
+    );
+    assert_eq!(
+        session::update_event(&json!({
+            "sessionUpdate": "current_mode_update",
+            "modeId": "code"
+        })),
+        Some(Event::CurrentMode("code".into()))
+    );
+    let updated = session::update_event(&json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+            {
+                "id": "thought_level",
+                "name": "Reasoning",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ]
+    }));
+    assert!(matches!(
+        updated,
+        Some(Event::ConfigOptions(ref opts))
+            if opts.len() == 1 && opts[0].id == "thought_level" && opts[0].current_value == "high"
+    ));
+}
+
+#[test]
+fn set_config_option_live_updates_and_non_fatal_errors_over_stdio() {
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cfg-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}]}}';"#,
+        // 1. Valid set_config_option -> returns updated configOptions
+        "read req1;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opus","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}]}}';"#,
+        // 2. Server-initiated notifications
+        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cfg-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"ask"}}}';"#,
+        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cfg-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opus","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}]}}}';"#,
+        // 3. Rejected set_config_option -> RPC error, must NOT kill connection
+        "read req2;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"Unknown model"}}';"#,
+        // 4. Subsequent prompt succeeds cleanly
+        "read prompt;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cfg-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still alive"}}}}';"#,
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}';"#,
+        "sleep 5",
+    );
+    let (wake, wakes) = mpsc::channel();
+    let args = vec!["-c".into(), script.into()];
+    let mut client = Client::spawn("/bin/sh", &args, Path::new("/tmp"), None, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+
+    let Event::ConfigOptions(initial) = event(&client, &wakes) else {
+        panic!("expected initial ConfigOptions");
+    };
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].current_value, "sonnet");
+    assert_eq!(event(&client, &wakes), Event::Ready("cfg-1".into()));
+
+    client.set_config_option("model", "opus").unwrap();
+    let Event::ConfigChanged {
+        config_id,
+        value,
+        options,
+    } = event(&client, &wakes)
+    else {
+        panic!("expected ConfigChanged");
+    };
+    assert_eq!(config_id, "model");
+    assert_eq!(value, "opus");
+    assert_eq!(options.as_ref().unwrap()[0].current_value, "opus");
+
+    assert_eq!(event(&client, &wakes), Event::CurrentMode("ask".into()));
+    assert!(matches!(
+        event(&client, &wakes),
+        Event::ConfigOptions(opts) if opts[1].current_value == "ask"
+    ));
+
+    client.set_config_option("model", "nonexistent").unwrap();
+    let Event::ConfigError { config_id, message } = event(&client, &wakes) else {
+        panic!("expected non-fatal ConfigError");
+    };
+    assert_eq!(config_id, "model");
+    assert!(message.contains("Unknown model"), "got {message}");
+
+    // Connection must remain alive and able to run prompts.
+    client.prompt("ping").unwrap();
+    assert_eq!(event(&client, &wakes), Event::Text("still alive".into()));
+    assert_eq!(event(&client, &wakes), Event::Finished("end_turn".into()));
+}
+
+#[test]
+fn legacy_set_model_set_mode_and_resume_config_over_stdio() {
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"gpt-4","availableModels":[{"modelId":"gpt-4","name":"GPT-4"},{"modelId":"gpt-5","name":"GPT-5"}]},"modes":{"currentModeId":"code","availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]}}}';"#,
+        // set_model returns null result (void RPC)
+        "read req_model;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":null}';"#,
+        // set_mode returns empty object
+        "read req_mode;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}';"#,
+        // set_mode rejected with error
+        "read req_bad;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Unsupported mode"}}';"#,
+        // prompt still succeeds after rejected mode change
+        "read prompt;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}';"#,
+        "sleep 5",
+    );
+    let (wake, wakes) = mpsc::channel();
+    let args = vec!["-c".into(), script.into()];
+    let mut client = Client::spawn(
+        "/bin/sh",
+        &args,
+        Path::new("/tmp"),
+        Some("prev-1"),
+        move || {
+            let _ = wake.send(());
+        },
+    )
+    .unwrap();
+
+    let Event::ConfigOptions(initial) = event(&client, &wakes) else {
+        panic!("expected legacy ConfigOptions from session/resume");
+    };
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].source, ConfigOptionSource::LegacyModel);
+    assert_eq!(initial[1].source, ConfigOptionSource::LegacyMode);
+    assert_eq!(event(&client, &wakes), Event::Ready("prev-1".into()));
+
+    client.set_model("gpt-5").unwrap();
+    assert_eq!(
+        event(&client, &wakes),
+        Event::ConfigChanged {
+            config_id: "model".into(),
+            value: "gpt-5".into(),
+            options: None,
+        }
+    );
+
+    client.set_mode("plan").unwrap();
+    assert_eq!(
+        event(&client, &wakes),
+        Event::ConfigChanged {
+            config_id: "mode".into(),
+            value: "plan".into(),
+            options: None,
+        }
+    );
+
+    client.set_mode("invalid").unwrap();
+    let Event::ConfigError { config_id, message } = event(&client, &wakes) else {
+        panic!("expected ConfigError");
+    };
+    assert_eq!(config_id, "mode");
+    assert!(message.contains("Unsupported mode"), "got {message}");
+
+    client.prompt("after error").unwrap();
+    assert_eq!(event(&client, &wakes), Event::Finished("end_turn".into()));
+}
+
+#[test]
+fn load_session_parses_config_and_rejects_config_changes_during_running_turn() {
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}}';"#,
+        "read prompt;",
+        "sleep 5",
+    );
+    let (wake, wakes) = mpsc::channel();
+    let args = vec!["-c".into(), script.into()];
+    let mut client = Client::spawn(
+        "/bin/sh",
+        &args,
+        Path::new("/tmp"),
+        Some("loaded-1"),
+        move || {
+            let _ = wake.send(());
+        },
+    )
+    .unwrap();
+
+    let Event::ConfigOptions(opts) = event(&client, &wakes) else {
+        panic!("expected ConfigOptions from session/load");
+    };
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].current_value, "m1");
+    assert_eq!(event(&client, &wakes), Event::Ready("loaded-1".into()));
+
+    client.prompt("working").unwrap();
+    assert!(client.set_config_option("model", "m2").is_err());
+    assert!(client.set_mode("code").is_err());
+    assert!(client.set_model("m2").is_err());
 }

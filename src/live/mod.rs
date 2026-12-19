@@ -15,6 +15,7 @@ use rune::{Key, KeyEvent, Mods, TextEdit, Tx, Waker};
 use runestone::shell::{Action, Overlay, Shell};
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -32,6 +33,8 @@ enum Page {
 enum MenuTarget {
     Project(String),
     Session(usize),
+    ComposerAgent(usize),
+    ComposerConfig { conv_id: usize, config_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +152,7 @@ impl App {
                                 path: cwd,
                                 expanded: true,
                                 default_agent: None,
+                                agent_defaults: BTreeMap::new(),
                             });
                             migrated = true;
                         }
@@ -249,6 +253,21 @@ impl App {
         self.projects
             .iter()
             .find(|p| normalize_path(&p.path) == norm)
+    }
+
+    fn project_for_cwd_mut(&mut self, cwd: &Path) -> Option<&mut Project> {
+        let norm = normalize_path(cwd);
+        self.projects
+            .iter_mut()
+            .find(|p| normalize_path(&p.path) == norm)
+    }
+
+    fn agent_defaults_for(&self, project: &Project, agent: &str) -> BTreeMap<String, String> {
+        project
+            .agent_defaults
+            .get(agent)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn sessions_for_project(&self, project: &Project) -> Vec<&Conversation> {
@@ -381,9 +400,10 @@ impl App {
             return Some(existing.id);
         }
         let agent = self.default_agent_for(&project);
+        let defaults = self.agent_defaults_for(&project, &agent);
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let session = Session::draft(project.path.clone(), agent);
+        let session = Session::draft_with_defaults(project.path.clone(), agent, defaults);
         self.sessions.push(Conversation::new(id, session));
         Some(id)
     }
@@ -420,6 +440,13 @@ impl App {
         };
         conv.unread = false;
         let transcript = conv.transcript.clone();
+        if matches!(
+            self.menu_target,
+            Some(MenuTarget::ComposerAgent(_) | MenuTarget::ComposerConfig { .. })
+        ) {
+            self.menu_target = None;
+            self.shell.overlays.dismiss(tx);
+        }
         self.show(Page::Session(id));
         tx.instant();
         transcript.restore(tx);
@@ -488,6 +515,7 @@ impl App {
             path: canonical.clone(),
             expanded: true,
             default_agent: None,
+            agent_defaults: BTreeMap::new(),
         };
         if let Err(e) = store.projects() {
             self.dialog_error = Some(format!("Check projects.json: {e}"));
@@ -527,6 +555,33 @@ impl App {
         self.shell
             .overlays
             .open_popover_at("session-menu", anchor, tx);
+    }
+
+    fn open_composer_agent_menu(&mut self, conv_id: usize, tx: &mut Tx) {
+        let Some(conv) = self.find_session(conv_id) else {
+            return;
+        };
+        if conv.session.phase != Phase::Draft || self.agents.is_empty() {
+            return;
+        }
+        self.menu_target = Some(MenuTarget::ComposerAgent(conv_id));
+        self.shell
+            .overlays
+            .open_popover_at("composer-agent-menu", "composer-agent", tx);
+    }
+
+    fn open_composer_config_menu(&mut self, conv_id: usize, config_id: String, tx: &mut Tx) {
+        let Some(conv) = self.find_session(conv_id) else {
+            return;
+        };
+        if conv.session.phase != Phase::Ready || conv.session.is_switching_config() {
+            return;
+        }
+        let anchor = format!("composer-config-{config_id}");
+        self.menu_target = Some(MenuTarget::ComposerConfig { conv_id, config_id });
+        self.shell
+            .overlays
+            .open_popover_at("composer-config-menu", anchor, tx);
     }
 
     fn open_remove_project_dialog(&mut self, project_id: String, tx: &mut Tx) {
@@ -658,11 +713,41 @@ impl App {
     }
 
     fn set_draft_agent(&mut self, conv_id: usize, agent_name: String) {
-        if let Some(conv) = self.find_session_mut(conv_id)
-            && let Err(e) = conv.session.set_agent(agent_name)
-        {
-            self.error = Some(e);
+        let cwd = match self.find_session_mut(conv_id) {
+            Some(conv) => match conv.session.set_agent(agent_name.clone()) {
+                Ok(()) => conv.session.history.cwd.clone(),
+                Err(e) => {
+                    self.error = Some(e);
+                    return;
+                }
+            },
+            None => return,
+        };
+        let mut defaults = BTreeMap::new();
+        let mut projects_changed = false;
+        if let Some(project) = self.project_for_cwd_mut(&cwd) {
+            if project.default_agent.as_deref() != Some(agent_name.as_str()) {
+                project.default_agent = Some(agent_name.clone());
+                projects_changed = true;
+            }
+            if let Some(saved) = project.agent_defaults.get(&agent_name) {
+                defaults = saved.clone();
+            }
         }
+        if let Some(conv) = self.find_session_mut(conv_id) {
+            conv.session.set_desired_defaults(defaults);
+        }
+        if projects_changed {
+            self.save_projects();
+        }
+        self.error = None;
+    }
+
+    fn select_config_option(&mut self, conv_id: usize, config_id: String, value: String) {
+        let Some(conv) = self.find_session_mut(conv_id) else {
+            return;
+        };
+        self.error = conv.session.set_config_option(&config_id, &value).err();
     }
 
     fn connect(&mut self, conv_id: usize) {
@@ -778,6 +863,7 @@ impl App {
         }
 
         let active = self.active_session_id();
+        let mut confirmed_defaults: Vec<(PathBuf, String, String, String)> = Vec::new();
         for conversation in &mut self.sessions {
             let outcome = conversation.session.poll();
             if outcome.changed {
@@ -786,6 +872,19 @@ impl App {
                 {
                     conversation.draft = TextEdit::new(&prompt);
                 }
+                if let Some(err) = outcome.config_error
+                    && active == Some(conversation.id)
+                {
+                    self.error = Some(err);
+                }
+                for (config_id, value) in outcome.confirmed_user_configs {
+                    confirmed_defaults.push((
+                        conversation.session.history.cwd.clone(),
+                        conversation.session.history.agent.clone(),
+                        config_id,
+                        value,
+                    ));
+                }
                 conversation.project();
                 if active != Some(conversation.id)
                     && (outcome.completed_turn || outcome.failed || outcome.permission_requested)
@@ -793,6 +892,21 @@ impl App {
                     conversation.unread = true;
                 }
                 changed = true;
+            }
+        }
+        if !confirmed_defaults.is_empty() {
+            let mut projects_changed = false;
+            for (cwd, agent_name, config_id, value) in confirmed_defaults {
+                if let Some(project) = self.project_for_cwd_mut(&cwd) {
+                    let entry = project.agent_defaults.entry(agent_name).or_default();
+                    if entry.get(&config_id).map(String::as_str) != Some(value.as_str()) {
+                        entry.insert(config_id, value);
+                        projects_changed = true;
+                    }
+                }
+            }
+            if projects_changed {
+                self.save_projects();
             }
         }
         changed
@@ -815,10 +929,10 @@ impl App {
         }
 
         if phase {
-            let Some(store) = self.store.as_ref() else {
+            if self.store.is_none() {
                 self.error = Some("No writable config directory".into());
                 return;
-            };
+            }
             let agent = self
                 .agents
                 .iter()
@@ -830,11 +944,45 @@ impl App {
                 return;
             };
             let wake = self.waker.clone();
+            let (cwd, need_defaults) = match self.find_session(conv_id) {
+                Some(conv) => (
+                    conv.session.history.cwd.clone(),
+                    conv.session.history.agent != agent.name,
+                ),
+                None => return,
+            };
+            let mut defaults_to_apply = None;
+            let mut projects_changed = false;
+            if let Some(project) = self.project_for_cwd_mut(&cwd) {
+                if project.default_agent.as_deref() != Some(agent.name.as_str()) {
+                    project.default_agent = Some(agent.name.clone());
+                    projects_changed = true;
+                }
+                if need_defaults {
+                    defaults_to_apply = Some(
+                        project
+                            .agent_defaults
+                            .get(&agent.name)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            if projects_changed {
+                self.save_projects();
+            }
+            let Some(store) = self.store.as_ref() else {
+                self.error = Some("No writable config directory".into());
+                return;
+            };
             let Some(conv) = self.sessions.iter_mut().find(|c| c.id == conv_id) else {
                 return;
             };
             if conv.session.history.agent != agent.name {
                 let _ = conv.session.set_agent(agent.name.clone());
+            }
+            if let Some(defaults) = defaults_to_apply {
+                conv.session.set_desired_defaults(defaults);
             }
             match conv
                 .session
@@ -861,7 +1009,7 @@ impl App {
         let Some(conv) = self.find_session_mut(conv_id) else {
             return;
         };
-        if conv.session.phase != Phase::Ready {
+        if conv.session.phase != Phase::Ready || conv.session.is_switching_config() {
             return;
         }
         match conv.session.prompt(&text) {

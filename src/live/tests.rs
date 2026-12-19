@@ -5,8 +5,9 @@ use rune::{Env, Key, KeyEvent};
 use runestone::testing::{advance, click, runtime};
 use std::fs;
 
-fn boot(store: Store) -> rune::Runtime<App> {
+fn boot_sized(store: Store, size: (f32, f32)) -> rune::Runtime<App> {
     let mut spec = spec();
+    spec.size = size;
     spec.init = || {
         App::load(
             Err(std::io::Error::other("test")),
@@ -17,6 +18,10 @@ fn boot(store: Store) -> rune::Runtime<App> {
     rt.update(move |app, _| *app = App::load(Ok(store), RenderPreference::default()));
     advance(&mut rt, 0.2);
     rt
+}
+
+fn boot(store: Store) -> rune::Runtime<App> {
+    boot_sized(store, (1160., 800.))
 }
 
 fn type_text(rt: &mut rune::Runtime<App>, text: &str) {
@@ -43,6 +48,7 @@ fn saved_sessions_keep_separate_drafts_and_never_start_agents_on_selection() {
                 ],
                 auto_title: false,
                 updated_at: 100 + idx as u64,
+                config: vec![],
             })
             .unwrap();
     }
@@ -154,6 +160,7 @@ fn orphan_sessions_remain_accessible_when_projects_file_exists() {
             path: repo_a.canonicalize().unwrap(),
             expanded: true,
             default_agent: None,
+            agent_defaults: BTreeMap::new(),
         }])
         .unwrap();
     store
@@ -165,6 +172,7 @@ fn orphan_sessions_remain_accessible_when_projects_file_exists() {
             messages: vec![Message::User("Hello".into())],
             auto_title: false,
             updated_at: 200,
+            config: vec![],
         })
         .unwrap();
 
@@ -192,6 +200,7 @@ fn collapsed_project_shows_attention_indicator_for_running_and_permission() {
             messages: vec![],
             auto_title: false,
             updated_at: 100,
+            config: vec![],
         })
         .unwrap();
 
@@ -258,6 +267,7 @@ fn draft_reuses_blank_switches_agent_renames_and_deletes_session() {
             path: repo.canonicalize().unwrap(),
             expanded: true,
             default_agent: Some("SecondAgent".into()),
+            agent_defaults: BTreeMap::new(),
         }])
         .unwrap();
 
@@ -309,6 +319,7 @@ fn sidebar_arrow_keys_are_scoped_to_sidebar() {
                 messages: vec![],
                 auto_title: false,
                 updated_at: 100 + idx as u64,
+                config: vec![],
             })
             .unwrap();
     }
@@ -347,6 +358,7 @@ fn background_completion_marks_unread_and_clears_on_select() {
                 messages: vec![],
                 auto_title: false,
                 updated_at: 100 + idx as u64,
+                config: vec![],
             })
             .unwrap();
     }
@@ -419,6 +431,7 @@ fn draft_first_prompt_spawns_agent_auto_titles_and_persists_reply() {
             path: repo.canonicalize().unwrap(),
             expanded: true,
             default_agent: None,
+            agent_defaults: BTreeMap::new(),
         }])
         .unwrap();
 
@@ -504,6 +517,7 @@ fn consecutive_tool_calls_expand_individually() {
             .collect(),
         auto_title: false,
         updated_at: 0,
+        config: vec![],
     };
     let dir = tempfile::tempdir().unwrap();
     let mut c = Conversation::new(
@@ -535,6 +549,7 @@ fn reasoning_plan_grouping_and_failed_tool_projection() {
         messages: vec![Message::User("Fix tests".into())],
         auto_title: false,
         updated_at: 0,
+        config: vec![],
     };
     let dir = tempfile::tempdir().unwrap();
     let mut c = Conversation::new(
@@ -833,6 +848,7 @@ fn live_running_spinner_respects_reduced_motion_and_scroll_preserves_place_while
             messages,
             auto_title: false,
             updated_at: 100,
+            config: vec![],
         })
         .unwrap();
 
@@ -943,6 +959,7 @@ fn expanded_live_tool_plan_and_reasoning_update_in_place_and_survive_session_swi
             messages: vec![Message::User("Hi".into()), Message::Assistant("Yo".into())],
             auto_title: false,
             updated_at: 90,
+            config: vec![],
         })
         .unwrap();
     store
@@ -954,6 +971,7 @@ fn expanded_live_tool_plan_and_reasoning_update_in_place_and_survive_session_swi
             messages: vec![Message::User("Refactor".into())],
             auto_title: false,
             updated_at: 100,
+            config: vec![],
         })
         .unwrap();
 
@@ -1117,6 +1135,7 @@ fn approval_card_renders_context_queue_and_scoped_keyboard_shortcuts() {
             path: repo.canonicalize().unwrap(),
             expanded: true,
             default_agent: None,
+            agent_defaults: BTreeMap::new(),
         }])
         .unwrap();
 
@@ -1250,6 +1269,7 @@ fn inline_stderr_diagnostic_renders_disclosure_and_reconnects_on_retry() {
             path: repo.canonicalize().unwrap(),
             expanded: true,
             default_agent: None,
+            agent_defaults: BTreeMap::new(),
         }])
         .unwrap();
 
@@ -1332,6 +1352,7 @@ fn header_disconnect_stops_live_session_and_background_attention_distinguishes_e
                 messages: vec![Message::User("Saved history".into())],
                 auto_title: false,
                 updated_at: 100 + idx as u64,
+                config: vec![],
             })
             .unwrap();
     }
@@ -1409,4 +1430,394 @@ fn header_disconnect_stops_live_session_and_background_attention_distinguishes_e
         .find(|e| e.key.as_deref() == Some("project-attention-proj-1"))
         .expect("permission attention badge");
     assert_eq!(badge.label.as_deref(), Some("Needs permission"));
+}
+
+#[test]
+fn composer_agent_model_and_mode_pickers_persist_and_recall_project_defaults() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let rpc_log = dir.path().join("agent-rpc.log");
+    let store = Store(dir.path().into());
+
+    // Scripted agent supports grouped model options, flat mode options, and thought_level,
+    // handles set_config_option (rejecting "bad-mode" non-fatally), emits a live
+    // current_mode_update, and logs every incoming RPC line.
+    let script = format!(
+        concat!(
+            "read _; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'; "#,
+            "read _; ",
+            r#"printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-%s","configOptions":[{{"id":"model","name":"Model","description":"Choose a language model","category":"model","type":"select","currentValue":"claude-sonnet","options":[{{"group":"anthropic","name":"Anthropic","options":[{{"value":"claude-sonnet","name":"Claude Sonnet","description":"Fast balanced"}},{{"value":"claude-opus","name":"Claude Opus","description":"Deep reasoning"}}]}},{{"group":"openai","name":"OpenAI","options":[{{"value":"gpt-5","name":"GPT-5"}}]}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{{"value":"code","name":"Code"}},{{"value":"plan","name":"Plan"}},{{"value":"bad-mode","name":"Restricted"}}]}},{{"id":"thought_level","name":"Reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium"}},{{"value":"high","name":"High"}}]}}]}}}}\n' "$$"; "#,
+            "while IFS= read -r line; do ",
+            "printf '%s\n' \"$line\" >> '{log}'; ",
+            r#"id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); "#,
+            "case \"$line\" in ",
+            "*session/set_config_option*bad-mode*) ",
+            r#"printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32602,"message":"Restricted mode unavailable"}}}}\n' "$id"; "#,
+            ";; ",
+            "*session/set_config_option*claude-opus*) ",
+            r#"printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-opus","options":[{{"group":"anthropic","name":"Anthropic","options":[{{"value":"claude-sonnet","name":"Claude Sonnet"}},{{"value":"claude-opus","name":"Claude Opus"}}]}},{{"group":"openai","name":"OpenAI","options":[{{"value":"gpt-5","name":"GPT-5"}}]}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{{"value":"code","name":"Code"}},{{"value":"plan","name":"Plan"}},{{"value":"bad-mode","name":"Restricted"}}]}},{{"id":"thought_level","name":"Reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium"}},{{"value":"high","name":"High"}}]}}]}}}}\n' "$id"; "#,
+            ";; ",
+            "*session/set_config_option*plan*) ",
+            r#"printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"; "#,
+            ";; ",
+            "*session/prompt*) ",
+            r#"printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Reply ok"}}}}}}}}\n' "$$"; "#,
+            r#"printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"; "#,
+            ";; ",
+            "esac; ",
+            "done",
+        ),
+        log = rpc_log.display()
+    );
+    store
+        .save_agents(&[
+            Agent {
+                name: "UnusedAgent".into(),
+                program: "/bin/false".into(),
+                args: vec![],
+            },
+            Agent {
+                name: "ConfigAgent".into(),
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+            },
+        ])
+        .unwrap();
+    store
+        .save_projects(&[Project {
+            id: "proj-1".into(),
+            name: "repo".into(),
+            path: repo.canonicalize().unwrap(),
+            expanded: true,
+            default_agent: None,
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+
+    let mut rt = boot(Store(dir.path().into()));
+    assert_eq!(rt.state.sessions[0].session.phase, Phase::Draft);
+    assert_eq!(rt.state.sessions[0].session.history.agent, "UnusedAgent");
+
+    // On Draft: editable composer agent selector is shown; no config pickers yet.
+    assert!(rt.find("composer-agent").is_some());
+    assert!(rt.find("composer-config-model").is_none());
+    click(&mut rt, "composer-agent");
+    assert!(rt.find("composer-agent-option-1").is_some());
+    click(&mut rt, "composer-agent-option-1");
+    assert_eq!(rt.state.sessions[0].session.history.agent, "ConfigAgent");
+    // Switching draft agent persists project.default_agent immediately.
+    let saved_projects = store.projects().unwrap();
+    assert_eq!(
+        saved_projects[0].default_agent.as_deref(),
+        Some("ConfigAgent")
+    );
+
+    // Send first prompt -> spawns ConfigAgent, advertises model/mode/thought_level.
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Hello config");
+    click(&mut rt, "send");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.sessions[0].session.phase != Phase::Ready
+        || rt.state.sessions[0].session.history.messages.len() < 3
+    {
+        advance(&mut rt, 0.05);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(Instant::now() < deadline, "timed out waiting for Ready");
+    }
+    advance(&mut rt, 0.1);
+
+    // Once bound to history: editable agent selector is replaced by read-only label,
+    // and advertised model / mode / thought_level pickers appear.
+    assert!(rt.find("composer-agent").is_none());
+    assert!(rt.find("composer-agent-readonly").is_some());
+    assert!(rt.find("composer-config-model").is_some());
+    assert!(rt.find("composer-config-mode").is_some());
+    assert!(rt.find("composer-config-thought_level").is_some());
+
+    // Open grouped Model popover -> verifies group headers and selects "Claude Opus" (index 1).
+    click(&mut rt, "composer-config-model");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Anthropic"))
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("OpenAI"))
+    );
+    click(&mut rt, "composer-config-option-1");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.sessions[0].session.is_switching_config()
+        || rt.state.sessions[0].session.history.config_display("model") != Some("Claude Opus")
+    {
+        advance(&mut rt, 0.05);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for model switch"
+        );
+    }
+    advance(&mut rt, 0.1);
+
+    // Project defaults now remember model = claude-opus for ConfigAgent.
+    let saved_projects = store.projects().unwrap();
+    assert_eq!(
+        saved_projects[0]
+            .agent_defaults
+            .get("ConfigAgent")
+            .and_then(|m| m.get("model"))
+            .map(String::as_str),
+        Some("claude-opus")
+    );
+
+    // Open Mode popover and select rejected "bad-mode" (index 2): non-fatal error, stays Ready!
+    click(&mut rt, "composer-config-mode");
+    click(&mut rt, "composer-config-option-2");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.sessions[0].session.is_switching_config() || rt.state.error.is_none() {
+        advance(&mut rt, 0.05);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for rejected mode error"
+        );
+    }
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Restricted mode unavailable"))
+    );
+    assert_eq!(rt.state.sessions[0].session.phase, Phase::Ready);
+    assert_eq!(
+        rt.state.sessions[0].session.history.config_display("mode"),
+        Some("Code")
+    );
+
+    // Disconnect -> interactive pickers disappear, read-only saved config chips remain visible.
+    click(&mut rt, "disconnect");
+    assert_eq!(rt.state.sessions[0].session.phase, Phase::Saved);
+    assert!(rt.find("composer-config-model").is_none());
+    assert!(rt.find("composer-saved-config-model").is_some());
+    assert!(rt.find("composer-saved-config-mode").is_some());
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("session-subtitle")
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("ConfigAgent") && t.contains("Claude Opus"))
+    }));
+
+    // Open a NEW draft in the same project -> recalls default_agent ("ConfigAgent") AND applies
+    // saved default model ("claude-opus") on Ready before sending its first prompt!
+    click(&mut rt, "project-new-proj-1");
+    let second_id = rt.state.active_session_id().unwrap();
+    assert_ne!(second_id, 0);
+    assert_eq!(
+        rt.state
+            .find_session(second_id)
+            .unwrap()
+            .session
+            .history
+            .agent,
+        "ConfigAgent"
+    );
+    click(&mut rt, "draft");
+    type_text(&mut rt, "Second session prompt");
+    click(&mut rt, "send");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.find_session(second_id).unwrap().session.phase != Phase::Ready
+        || rt
+            .state
+            .find_session(second_id)
+            .unwrap()
+            .session
+            .history
+            .messages
+            .len()
+            < 3
+    {
+        advance(&mut rt, 0.05);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for second session"
+        );
+    }
+    assert_eq!(
+        rt.state
+            .find_session(second_id)
+            .unwrap()
+            .session
+            .history
+            .config_display("model"),
+        Some("Claude Opus")
+    );
+}
+
+#[test]
+fn composer_pickers_hide_unadvertised_disable_while_running_and_fit_narrow_window() {
+    use crate::acp;
+    use crate::session::PollOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let store = Store(dir.path().into());
+    store
+        .create(&History {
+            title: "Narrow layout".into(),
+            cwd: repo.canonicalize().unwrap(),
+            agent: "Claude".into(),
+            remote: Some("r-1".into()),
+            messages: vec![Message::User("Hi".into())],
+            auto_title: false,
+            updated_at: 100,
+            config: vec![],
+        })
+        .unwrap();
+
+    let mut rt = boot_sized(store, (800., 540.));
+
+    // Live session with NO advertised options hides all config pickers.
+    rt.update(|app, _| {
+        app.sessions[0].session.phase = Phase::Ready;
+    });
+    advance(&mut rt, 0.1);
+    assert!(rt.find("composer-config-model").is_none());
+    assert!(rt.find("composer-config-mode").is_none());
+
+    // Advertise model + mode + thought_level with long names and check layout bounds at 800x540.
+    rt.update(|app, _| {
+        let mut out = PollOutcome::default();
+        app.sessions[0].session.apply(
+            acp::Event::ConfigOptions(vec![
+                acp::ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    category: Some("model".into()),
+                    current_value: "claude-opus-4-5-extended".into(),
+                    choices: vec![
+                        acp::ConfigChoice {
+                            value: "claude-opus-4-5-extended".into(),
+                            name: "Claude Opus 4.5 Extended Reasoning".into(),
+                            description: None,
+                            group: None,
+                        },
+                        acp::ConfigChoice {
+                            value: "claude-sonnet".into(),
+                            name: "Claude Sonnet".into(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                    source: acp::ConfigOptionSource::ConfigOption,
+                },
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: None,
+                    category: Some("mode".into()),
+                    current_value: "code".into(),
+                    choices: vec![
+                        acp::ConfigChoice {
+                            value: "code".into(),
+                            name: "Code".into(),
+                            description: None,
+                            group: None,
+                        },
+                        acp::ConfigChoice {
+                            value: "plan".into(),
+                            name: "Plan".into(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                    source: acp::ConfigOptionSource::ConfigOption,
+                },
+                acp::ConfigOption {
+                    id: "thought_level".into(),
+                    name: "Reasoning".into(),
+                    description: None,
+                    category: Some("thought_level".into()),
+                    current_value: "high".into(),
+                    choices: vec![
+                        acp::ConfigChoice {
+                            value: "low".into(),
+                            name: "Low".into(),
+                            description: None,
+                            group: None,
+                        },
+                        acp::ConfigChoice {
+                            value: "high".into(),
+                            name: "High".into(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                    source: acp::ConfigOptionSource::ConfigOption,
+                },
+            ]),
+            &mut out,
+        );
+    });
+    advance(&mut rt, 0.1);
+
+    let send_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("send"))
+        .expect("send button visible")
+        .rect;
+    let model_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("composer-config-model"))
+        .expect("model picker visible")
+        .rect;
+    assert!(
+        send_rect[0] + send_rect[2] <= 800.5,
+        "send button overflowed narrow window: {send_rect:?}"
+    );
+    assert!(
+        model_rect[2] > 20. && model_rect[0] + model_rect[2] <= send_rect[0] + 1.0,
+        "model picker overlapped send button: model={model_rect:?}, send={send_rect:?}"
+    );
+
+    // Server-initiated current_mode_update reflects live in the composer mode picker.
+    rt.update(|app, _| {
+        let mut out = PollOutcome::default();
+        app.sessions[0]
+            .session
+            .apply(acp::Event::CurrentMode("plan".into()), &mut out);
+    });
+    advance(&mut rt, 0.1);
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("composer-config-mode") && e.label.as_deref() == Some("Mode: Plan")
+    }));
+
+    // While Running, config pickers are disabled and clicking them does not open a popover.
+    rt.update(|app, _| {
+        app.sessions[0].session.phase = Phase::Running;
+    });
+    advance(&mut rt, 0.1);
+    let model_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("composer-config-model"))
+        .unwrap();
+    assert!(
+        model_btn.disabled,
+        "model picker must be disabled while running"
+    );
+    click(&mut rt, "composer-config-model");
+    assert!(rt.find("composer-config-option-0").is_none());
 }

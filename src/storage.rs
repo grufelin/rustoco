@@ -1,6 +1,7 @@
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -43,6 +44,8 @@ pub struct Project {
     pub expanded: bool,
     #[serde(default)]
     pub default_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Project {
@@ -129,6 +132,40 @@ pub enum Message {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_name: Option<String>,
+}
+
+impl SavedConfig {
+    pub fn display_value(&self) -> &str {
+        self.value_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.value)
+    }
+
+    pub fn effective_category(&self) -> Option<&str> {
+        if let Some(cat) = self.category.as_deref()
+            && !cat.is_empty()
+        {
+            return Some(cat);
+        }
+        match self.id.as_str() {
+            "model" => Some("model"),
+            "mode" => Some("mode"),
+            "thought_level" => Some("thought_level"),
+            _ => None,
+        }
+    }
+}
+
 /// Only durable conversation data belongs here. Permission requests are scoped
 /// to a running process and can never be answered from a saved transcript.
 #[derive(Debug, Serialize, Deserialize)]
@@ -142,6 +179,18 @@ pub struct History {
     pub auto_title: bool,
     #[serde(default)]
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config: Vec<SavedConfig>,
+}
+
+impl History {
+    pub fn config_display(&self, category: &str) -> Option<&str> {
+        self.config
+            .iter()
+            .find(|c| c.effective_category() == Some(category))
+            .map(SavedConfig::display_value)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 pub fn now_millis() -> u64 {
@@ -406,6 +455,7 @@ fn sessions_survive_restart_and_one_bad_file_does_not_hide_the_rest() {
         messages: vec![],
         auto_title: false,
         updated_at: 100,
+        config: vec![],
     };
     let path = store.create(&h).unwrap();
     h.remote = Some("session-1".into());
@@ -537,6 +587,22 @@ fn rich_messages_round_trip_through_json() {
         ],
         auto_title: false,
         updated_at: 42,
+        config: vec![
+            SavedConfig {
+                id: "model".into(),
+                name: "Model".into(),
+                category: Some("model".into()),
+                value: "claude-sonnet-4".into(),
+                value_name: Some("Claude Sonnet 4".into()),
+            },
+            SavedConfig {
+                id: "mode".into(),
+                name: "Mode".into(),
+                category: Some("mode".into()),
+                value: "code".into(),
+                value_name: Some("Code".into()),
+            },
+        ],
     };
     let path = store.create(&history).unwrap();
     let loaded = store.histories().unwrap();
@@ -547,6 +613,9 @@ fn rich_messages_round_trip_through_json() {
         .1
         .unwrap();
     assert_eq!(restored.messages, history.messages);
+    assert_eq!(restored.config, history.config);
+    assert_eq!(restored.config_display("model"), Some("Claude Sonnet 4"));
+    assert_eq!(restored.config_display("mode"), Some("Code"));
 }
 
 #[test]
@@ -570,6 +639,10 @@ fn projects_persist_collapse_state_and_reject_invalid_or_duplicate_paths() {
         path: canonical_a.clone(),
         expanded: false,
         default_agent: Some("OpenCode".into()),
+        agent_defaults: BTreeMap::from([(
+            "OpenCode".into(),
+            BTreeMap::from([("model".into(), "claude-sonnet".into())]),
+        )]),
     };
     assert_eq!(proj_a.id, "proj-1");
     assert_eq!(proj_a.name, "repo-a");
@@ -599,6 +672,7 @@ fn projects_persist_collapse_state_and_reject_invalid_or_duplicate_paths() {
         path: canonical_b,
         expanded: true,
         default_agent: None,
+        agent_defaults: BTreeMap::new(),
     };
     assert_eq!(proj_b.id, "proj-2");
 
@@ -638,4 +712,28 @@ fn configured_agent_overrides_discovery_without_shell_parsing() {
     let agents = store.agents().unwrap();
     assert_eq!(agents[0], agent);
     assert_eq!(agents.iter().filter(|a| a.name == agent.name).count(), 1);
+}
+
+#[test]
+fn legacy_projects_json_without_agent_defaults_deserializes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let store = Store(dir.path().into());
+    fs::write(
+        store.projects_path(),
+        serde_json::json!([{
+            "id": "proj-1",
+            "name": "repo",
+            "path": repo,
+            "expanded": true,
+            "default_agent": "Codex"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let projects = store.projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].default_agent.as_deref(), Some("Codex"));
+    assert!(projects[0].agent_defaults.is_empty());
 }

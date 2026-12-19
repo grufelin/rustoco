@@ -1,12 +1,12 @@
 //! Live state is scoped to one agent process. Restoring a file never starts it.
-use crate::acp::{self, Client, Event};
+use crate::acp::{self, Client, ConfigOption, ConfigOptionSource, Event};
 pub use crate::acp::{PermissionOptionKind, PermissionRequest as Permission};
 use crate::storage::{
-    Agent, History, Message, PlanEntry, Store, ToolContent, ToolLocation, derive_title, now_millis,
-    write_json,
+    Agent, History, Message, PlanEntry, SavedConfig, Store, ToolContent, ToolLocation,
+    derive_title, now_millis, write_json,
 };
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -30,12 +30,19 @@ impl Phase {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct PollOutcome {
     pub changed: bool,
     pub completed_turn: bool,
     pub failed: bool,
     pub permission_requested: bool,
+    pub config_error: Option<String>,
+    pub confirmed_user_configs: Vec<(String, String)>,
+}
+
+struct InFlightConfig {
+    config_id: String,
+    from_user: bool,
 }
 
 pub struct Session {
@@ -43,6 +50,10 @@ pub struct Session {
     pub phase: Phase,
     pub requests: VecDeque<Permission>,
     pub save_error: Option<String>,
+    config_options: Vec<ConfigOption>,
+    in_flight_config: Option<InFlightConfig>,
+    desired_defaults: BTreeMap<String, String>,
+    startup_config_queue: VecDeque<(String, String)>,
     path: Option<PathBuf>,
     client: Option<Client>,
     pending_prompt: Option<String>,
@@ -54,7 +65,16 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn draft(cwd: PathBuf, agent: String) -> Self {
+        Self::draft_with_defaults(cwd, agent, BTreeMap::new())
+    }
+
+    pub fn draft_with_defaults(
+        cwd: PathBuf,
+        agent: String,
+        desired_defaults: BTreeMap<String, String>,
+    ) -> Self {
         Self {
             history: History {
                 title: "New session".into(),
@@ -64,10 +84,15 @@ impl Session {
                 messages: vec![],
                 auto_title: true,
                 updated_at: now_millis(),
+                config: vec![],
             },
             path: None,
             phase: Phase::Draft,
             requests: VecDeque::new(),
+            config_options: Vec::new(),
+            in_flight_config: None,
+            desired_defaults,
+            startup_config_queue: VecDeque::new(),
             client: None,
             save_error: None,
             pending_prompt: None,
@@ -85,6 +110,10 @@ impl Session {
             path: Some(path),
             phase: Phase::Saved,
             requests: VecDeque::new(),
+            config_options: Vec::new(),
+            in_flight_config: None,
+            desired_defaults: BTreeMap::new(),
+            startup_config_queue: VecDeque::new(),
             client: None,
             save_error: None,
             pending_prompt: None,
@@ -117,11 +146,28 @@ impl Session {
             messages: vec![],
             auto_title: false,
             updated_at: now_millis(),
+            config: vec![],
         };
         let path = store
             .create(&history)
             .map_err(|e| format!("Create session: {e}"))?;
         Ok(Self::restore(path, history))
+    }
+
+    pub fn config_options(&self) -> &[ConfigOption] {
+        &self.config_options
+    }
+
+    pub fn is_switching_config(&self) -> bool {
+        self.in_flight_config.is_some()
+    }
+
+    pub fn switching_config_id(&self) -> Option<&str> {
+        self.in_flight_config.as_ref().map(|c| c.config_id.as_str())
+    }
+
+    pub fn set_desired_defaults(&mut self, defaults: BTreeMap<String, String>) {
+        self.desired_defaults = defaults;
     }
 
     pub fn is_persisted(&self) -> bool {
@@ -278,6 +324,9 @@ impl Session {
         }
         self.client = None;
         self.requests.clear();
+        self.config_options.clear();
+        self.in_flight_config = None;
+        self.startup_config_queue.clear();
         self.turn_started = None;
         if should_save {
             self.save();
@@ -309,6 +358,9 @@ impl Session {
         }
         self.client = None;
         self.requests.clear();
+        self.config_options.clear();
+        self.in_flight_config = None;
+        self.startup_config_queue.clear();
         self.turn_started = None;
         if should_save {
             self.save();
@@ -318,6 +370,9 @@ impl Session {
     pub fn stop_and_delete(&mut self, store: &Store) -> Result<(), String> {
         self.client = None;
         self.requests.clear();
+        self.config_options.clear();
+        self.in_flight_config = None;
+        self.startup_config_queue.clear();
         self.pending_prompt = None;
         self.failed_prompt = None;
         self.turn_started = None;
@@ -341,6 +396,9 @@ impl Session {
         if self.phase != Phase::Ready || text.trim().is_empty() {
             return Err("Wait for a ready session and enter a prompt".into());
         }
+        if self.in_flight_config.is_some() {
+            return Err("Wait for the current setting change to finish".into());
+        }
         self.client()?.prompt(text)?;
         if self.history.auto_title && self.history.messages.is_empty() {
             self.history.title = derive_title(text);
@@ -353,6 +411,52 @@ impl Session {
         self.touch_message(idx);
         self.history.updated_at = now_millis();
         self.save();
+        Ok(())
+    }
+
+    pub fn set_config_option(&mut self, config_id: &str, value: &str) -> Result<(), String> {
+        if self.phase != Phase::Ready {
+            return Err("Settings can only be changed while the session is ready".into());
+        }
+        if self.in_flight_config.is_some() {
+            return Err("Wait for the current setting change to finish".into());
+        }
+        let option = self
+            .config_options
+            .iter()
+            .find(|opt| opt.id == config_id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown session setting {config_id:?}"))?;
+        if !option.choices.is_empty() && !option.has_value(value) {
+            return Err(format!("Unsupported value {value:?} for {}", option.name));
+        }
+        if option.current_value == value {
+            return Ok(());
+        }
+        self.send_config_change(&option, value, true)
+    }
+
+    fn send_config_change(
+        &mut self,
+        option: &ConfigOption,
+        value: &str,
+        from_user: bool,
+    ) -> Result<(), String> {
+        match option.source {
+            ConfigOptionSource::ConfigOption => {
+                self.client()?.set_config_option(&option.id, value)?;
+            }
+            ConfigOptionSource::LegacyMode => {
+                self.client()?.set_mode(value)?;
+            }
+            ConfigOptionSource::LegacyModel => {
+                self.client()?.set_model(value)?;
+            }
+        }
+        self.in_flight_config = Some(InFlightConfig {
+            config_id: option.id.clone(),
+            from_user,
+        });
         Ok(())
     }
 
@@ -382,7 +486,13 @@ impl Session {
             outcome.changed = true;
             checkpoint |= matches!(
                 event,
-                Event::Ready(_) | Event::Finished(_) | Event::Failed(_) | Event::Permission(_)
+                Event::Ready(_)
+                    | Event::ConfigOptions(_)
+                    | Event::ConfigChanged { .. }
+                    | Event::CurrentMode(_)
+                    | Event::Finished(_)
+                    | Event::Failed(_)
+                    | Event::Permission(_)
             );
             self.apply(event, &mut outcome);
         }
@@ -407,26 +517,185 @@ impl Session {
         }
     }
 
+    fn merge_config_options(&mut self, incoming: Vec<ConfigOption>) {
+        if incoming
+            .iter()
+            .any(|o| o.source != ConfigOptionSource::ConfigOption)
+        {
+            self.config_options = incoming;
+        } else {
+            let has_model = incoming
+                .iter()
+                .any(|o| o.effective_category() == Some("model"));
+            let has_mode = incoming
+                .iter()
+                .any(|o| o.effective_category() == Some("mode"));
+            let mut merged = incoming;
+            for old in &self.config_options {
+                match old.source {
+                    ConfigOptionSource::LegacyModel if !has_model => merged.push(old.clone()),
+                    ConfigOptionSource::LegacyMode if !has_mode => merged.push(old.clone()),
+                    _ => {}
+                }
+            }
+            self.config_options = merged;
+        }
+        self.sync_history_config();
+    }
+
+    fn sync_history_config(&mut self) {
+        let saved: Vec<SavedConfig> = self
+            .config_options
+            .iter()
+            .filter(|opt| !opt.current_value.is_empty())
+            .map(|opt| SavedConfig {
+                id: opt.id.clone(),
+                name: opt.name.clone(),
+                category: opt.category.clone(),
+                value: opt.current_value.clone(),
+                value_name: opt.current_choice().map(|c| c.name.clone()),
+            })
+            .collect();
+        if !saved.is_empty() && self.history.config != saved {
+            self.history.config = saved;
+            self.dirty = true;
+        }
+    }
+
+    fn queue_desired_defaults(&mut self) {
+        let defaults = std::mem::take(&mut self.desired_defaults);
+        if defaults.is_empty() {
+            return;
+        }
+        let mut entries: Vec<(String, String)> = defaults.into_iter().collect();
+        entries.sort_by_key(|(key, _)| match key.as_str() {
+            "model" => (0u8, key.clone()),
+            "mode" => (1u8, key.clone()),
+            "thought_level" => (2u8, key.clone()),
+            _ => (3u8, key.clone()),
+        });
+        self.startup_config_queue.extend(entries);
+    }
+
+    fn advance_desired_defaults(&mut self, outcome: &mut PollOutcome) {
+        while self.in_flight_config.is_none() {
+            let Some((saved_key, saved_value)) = self.startup_config_queue.pop_front() else {
+                break;
+            };
+            let matched = self
+                .config_options
+                .iter()
+                .find(|opt| opt.id == saved_key)
+                .or_else(|| {
+                    self.config_options
+                        .iter()
+                        .find(|opt| opt.effective_category() == Some(saved_key.as_str()))
+                })
+                .cloned();
+            let Some(option) = matched else {
+                continue;
+            };
+            if option.current_value == saved_value || !option.has_value(&saved_value) {
+                continue;
+            }
+            if let Err(error) = self.send_config_change(&option, &saved_value, false) {
+                outcome.config_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    fn dispatch_pending_prompt(&mut self, outcome: &mut PollOutcome) {
+        if self.in_flight_config.is_some() || self.phase != Phase::Ready {
+            return;
+        }
+        if let Some(prompt) = self.pending_prompt.take()
+            && let Err(error) = self.prompt(&prompt)
+        {
+            let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
+            self.client = None;
+            self.config_options.clear();
+            self.in_flight_config = None;
+            self.startup_config_queue.clear();
+            self.failed_prompt = Some(prompt);
+            self.phase = Phase::Disconnected { error, stderr };
+            outcome.failed = true;
+        }
+    }
+
     pub(crate) fn apply(&mut self, event: Event, outcome: &mut PollOutcome) {
         match event {
             Event::Ready(id) => {
+                let was_new = self.history.remote.is_none();
                 self.history.remote = Some(id);
                 self.phase = Phase::Ready;
                 self.history.updated_at = now_millis();
                 self.dirty = true;
-                if let Some(prompt) = self.pending_prompt.take()
-                    && let Err(error) = self.prompt(&prompt)
-                {
-                    let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
-                    self.client = None;
-                    self.failed_prompt = Some(prompt);
-                    self.phase = Phase::Disconnected { error, stderr };
-                    outcome.failed = true;
+                if was_new && !self.desired_defaults.is_empty() {
+                    self.queue_desired_defaults();
+                    self.advance_desired_defaults(outcome);
                 }
+                self.dispatch_pending_prompt(outcome);
+            }
+            Event::ConfigOptions(options) => {
+                self.merge_config_options(options);
+            }
+            Event::ConfigChanged {
+                config_id,
+                value,
+                options,
+            } => {
+                let in_flight = self
+                    .in_flight_config
+                    .take_if(|pending| pending.config_id == config_id);
+                if let Some(new_opts) = options {
+                    self.merge_config_options(new_opts);
+                } else {
+                    if let Some(opt) = self
+                        .config_options
+                        .iter_mut()
+                        .find(|opt| opt.id == config_id)
+                    {
+                        opt.current_value = value.clone();
+                    }
+                    self.sync_history_config();
+                }
+                if in_flight.is_some_and(|pending| pending.from_user) {
+                    let confirmed_value = self
+                        .config_options
+                        .iter()
+                        .find(|opt| opt.id == config_id)
+                        .map(|opt| opt.current_value.clone())
+                        .unwrap_or(value);
+                    outcome
+                        .confirmed_user_configs
+                        .push((config_id, confirmed_value));
+                }
+                self.advance_desired_defaults(outcome);
+                self.dispatch_pending_prompt(outcome);
+            }
+            Event::CurrentMode(mode_id) => {
+                if let Some(opt) = self.config_options.iter_mut().find(|opt| {
+                    opt.source == ConfigOptionSource::LegacyMode
+                        || opt.effective_category() == Some("mode")
+                }) {
+                    opt.current_value = mode_id;
+                    self.sync_history_config();
+                }
+            }
+            Event::ConfigError { config_id, message } => {
+                self.in_flight_config
+                    .take_if(|pending| pending.config_id == config_id);
+                outcome.config_error = Some(message);
+                self.advance_desired_defaults(outcome);
+                self.dispatch_pending_prompt(outcome);
             }
             Event::Failed(error) => {
                 let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
                 self.requests.clear();
+                self.config_options.clear();
+                self.in_flight_config = None;
+                self.startup_config_queue.clear();
                 self.client = None;
                 self.turn_started = None;
                 self.failed_prompt = self.pending_prompt.take();
@@ -1098,4 +1367,165 @@ fn permission_enriches_missing_context_from_turn_and_drop_reaps_and_saves() {
             .messages
             .contains(&Message::Assistant("Checkpointed before drop".into()))
     );
+}
+
+#[test]
+fn startup_defaults_apply_before_first_prompt_and_preserve_config_on_disconnect() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let log_file = dir.path().join("rpc-order.log");
+    // Script records each incoming RPC method/params to rpc-order.log, advertises model+mode,
+    // handles set_config_option for model, rejects a later invalid choice without exiting,
+    // and answers the prompt.
+    let script = format!(
+        concat!(
+            "read _; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'; "#,
+            "read _; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-cfg","configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"fast","options":[{{"value":"fast","name":"Fast"}},{{"value":"smart","name":"Smart"}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{{"value":"code","name":"Code"}},{{"value":"plan","name":"Plan"}}]}}]}}}}'; "#,
+            "read r3; printf '%s\n' \"$r3\" >> '{log}'; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"smart","options":[{{"value":"fast","name":"Fast"}},{{"value":"smart","name":"Smart"}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"code","options":[{{"value":"code","name":"Code"}},{{"value":"plan","name":"Plan"}}]}}]}}}}'; "#,
+            "read r4; printf '%s\n' \"$r4\" >> '{log}'; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-cfg","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Applied smart"}}}}}}}}'; "#,
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'; "#,
+            // Next user-initiated mode switch returns an error (must stay Ready!)
+            "read r5; printf '%s\n' \"$r5\" >> '{log}'; ",
+            r#"printf '%s\n' '{{"jsonrpc":"2.0","id":5,"error":{{"code":-32602,"message":"Mode locked"}}}}'; "#,
+            "sleep 5",
+        ),
+        log = log_file.display()
+    );
+    let agent = Agent {
+        name: "Scripted".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script],
+    };
+    let defaults = BTreeMap::from([
+        ("model".into(), "smart".into()),
+        ("mode".into(), "code".into()), // already current -> must NOT send redundant RPC
+        ("unknown".into(), "bogus".into()), // unadvertised -> skipped silently
+        ("thought_level".into(), "high".into()), // unadvertised -> skipped silently
+    ]);
+    let mut session = Session::draft_with_defaults(dir.path().into(), agent.name.clone(), defaults);
+    session
+        .start_with_prompt(&store, &agent, "First prompt", || {})
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase != Phase::Ready || session.history.messages.len() < 3 {
+        session.poll();
+        assert!(
+            Instant::now() < deadline,
+            "timed out; phase={:?}, msgs={:?}",
+            session.phase,
+            session.history.messages
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Verify set_config_option ran BEFORE session/prompt.
+    let rpc_lines: Vec<Value> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rpc_lines.len(), 2);
+    assert_eq!(rpc_lines[0]["method"], "session/set_config_option");
+    assert_eq!(rpc_lines[0]["params"]["configId"], "model");
+    assert_eq!(rpc_lines[0]["params"]["value"], "smart");
+    assert_eq!(rpc_lines[1]["method"], "session/prompt");
+
+    assert_eq!(session.history.config_display("model"), Some("Smart"));
+    assert_eq!(session.history.config_display("mode"), Some("Code"));
+
+    // User-initiated switch rejected by agent reports non-fatal config_error and keeps session Ready.
+    session.set_config_option("mode", "plan").unwrap();
+    assert!(session.is_switching_config());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_error = None;
+    while session.is_switching_config() {
+        let out = session.poll();
+        if out.config_error.is_some() {
+            got_error = out.config_error;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        got_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Mode locked"))
+    );
+    assert_eq!(session.phase, Phase::Ready);
+    assert_eq!(session.history.config_display("mode"), Some("Code"));
+
+    // Disconnecting clears live options but preserves History.config on disk.
+    session.stop();
+    assert_eq!(session.phase, Phase::Saved);
+    assert!(session.config_options().is_empty());
+    assert_eq!(session.history.config_display("model"), Some("Smart"));
+    let restored = store.histories().unwrap().pop().unwrap().1.unwrap();
+    assert_eq!(restored.config_display("model"), Some("Smart"));
+    assert_eq!(restored.config_display("mode"), Some("Code"));
+}
+
+#[test]
+fn legacy_models_and_modes_switch_via_session_api_and_handle_current_mode_update() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let script = concat!(
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';"#,
+        "read _;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"leg-1","models":{"currentModelId":"gpt-4","availableModels":[{"modelId":"gpt-4","name":"GPT-4"},{"modelId":"gpt-5","name":"GPT-5"}]},"modes":{"currentModeId":"code","availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]}}}';"#,
+        "read req_model;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}';"#,
+        "read req_mode;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"currentModeId":"plan"}}';"#,
+        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"leg-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}';"#,
+        "sleep 5",
+    );
+    let agent = Agent {
+        name: "Legacy".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+    };
+    let mut session = Session::create(&store, &agent, dir.path().into(), "Legacy".into()).unwrap();
+    session.connect(&agent, || {});
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase != Phase::Ready {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.config_options().len(), 2);
+    assert_eq!(session.history.config_display("model"), Some("GPT-4"));
+    assert_eq!(session.history.config_display("mode"), Some("Code"));
+
+    session.set_config_option("model", "gpt-5").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut confirmed = Vec::new();
+    while session.is_switching_config() {
+        let out = session.poll();
+        confirmed.extend(out.confirmed_user_configs);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(confirmed, vec![("model".into(), "gpt-5".into())]);
+    assert_eq!(session.history.config_display("model"), Some("GPT-5"));
+
+    session.set_config_option("mode", "plan").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.is_switching_config() || session.history.config_display("mode") != Some("Code") {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Live current_mode_update switched mode back to Code cleanly.
+    assert_eq!(session.history.config_display("mode"), Some("Code"));
 }
