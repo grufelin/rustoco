@@ -1,0 +1,246 @@
+use super::Window;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const FIRST_TITLE: &str = "Original conversation";
+const FIRST_PROMPT: &str = "Run the first turn";
+const SECOND_PROMPT: &str = "Run the second turn";
+const RESUME_PROMPT: &str = "Run after restoring";
+const FIRST_CHUNK: &str = "First reply";
+const BACKGROUND_REPLY: &str = "First reply continued in the background";
+const APPROVED_REPLY: &str = "First reply continued in the background and was approved";
+const SECOND_REPLY: &str = "Second reply only";
+const RESUMED_REPLY: &str = "Reply after resuming the original session";
+
+#[test]
+#[ignore = "requires a Linux display"]
+fn live_window() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("rustoco");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("agents.json"),
+        json!([{
+            "name": "Window fixture",
+            "program": "/bin/sh",
+            "args": [
+                "-c", "export RUSTOCO_WINDOW_FIXTURE=1; exec \"$@\" 3>&1 1>/dev/null",
+                "window-fixture", env::current_exe().unwrap(), "--exact", "live::fixture_agent",
+                "--ignored", "--nocapture",
+            ],
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut window = Window::launch_with(&[], home);
+    window.wait("agent-0", |_| true);
+    type_into(&window, "session-title", FIRST_TITLE);
+    window.tap("start-session");
+    window.wait("session-0", |_| true);
+    window.wait("phase", |e| e["text"] == "Ready");
+    prompt(&window, FIRST_PROMPT);
+    wait_text(&window, FIRST_PROMPT);
+    window.wait("prose", |_| true);
+    wait_text(&window, FIRST_CHUNK);
+
+    window.tap("new-session");
+    window.tap("start-session");
+    window.wait("session-1", |_| true);
+    window.wait("phase", |e| e["text"] == "Ready");
+    prompt(&window, SECOND_PROMPT);
+    wait_text(&window, SECOND_REPLY);
+    window.wait("phase", |e| e["text"] == "Ready");
+
+    // Permission checkpoints the first transcript while the second conversation is visible.
+    fs::write(config.join("release-background"), []).unwrap();
+    let cwd = env::current_dir().unwrap().canonicalize().unwrap();
+    let original_id = until("background transcript checkpoint", || {
+        fs::read_dir(config.join("sessions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .find_map(|path| {
+                let history: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let messages = history["messages"].as_array().unwrap();
+                if !messages.contains(&json!({"Assistant": BACKGROUND_REPLY})) {
+                    return None;
+                }
+                assert_eq!(history["title"], FIRST_TITLE);
+                assert_eq!(history["agent"], "Window fixture");
+                assert_eq!(history["cwd"], json!(cwd));
+                Some(history["remote"].as_str().unwrap().to_owned())
+            })
+    });
+    let tree = window.call("tree", json!({}));
+    let elements = tree["tree"]["elements"].as_array().unwrap();
+    assert!(elements.iter().any(|e| e["text"] == SECOND_REPLY));
+    assert!(
+        !elements
+            .iter()
+            .any(|e| { e["key"] == "permission-0" || e["text"] == BACKGROUND_REPLY })
+    );
+
+    window.tap("session-0");
+    wait_text(&window, BACKGROUND_REPLY);
+    window.wait("permission-0", |e| e["label"] == "Allow once");
+    window.snapshot("permission");
+    window.tap("permission-0");
+    wait_text(&window, APPROVED_REPLY);
+    window.tap("cancel");
+    window.wait("phase", |e| e["text"] == "Ready");
+    window.tap("settings");
+    window.wait("save-agent", |_| true);
+
+    // Reuse the on-disk configuration and transcripts after stopping the original app.
+    fs::write(config.join("resume-id"), original_id).unwrap();
+    let home = std::mem::replace(&mut window.home, tempfile::tempdir().unwrap());
+    let socket = window.socket.clone();
+    drop(window);
+    fs::remove_file(socket).unwrap();
+
+    let window = Window::launch_with(&[], home);
+    window.wait("session-1", |_| true);
+    let original = window.find(FIRST_TITLE, |e| {
+        e["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("session-"))
+            && e["label"] == FIRST_TITLE
+    });
+    window.tap(original["key"].as_str().unwrap());
+    window.wait("phase", |e| e["text"] == "Saved");
+    wait_text(&window, APPROVED_REPLY);
+    window.tap("resume");
+    window.wait("phase", |e| e["text"] == "Ready");
+    prompt(&window, RESUME_PROMPT);
+    wait_text(&window, RESUMED_REPLY);
+    window.wait("phase", |e| e["text"] == "Ready");
+}
+
+fn wait_text(window: &Window, text: &str) {
+    window.find(text, |e| e["text"] == text);
+}
+
+fn prompt(window: &Window, text: &str) {
+    type_into(window, "draft", text);
+    window.tap("send");
+}
+
+fn type_into(window: &Window, key: &str, text: &str) {
+    window.tap(key);
+    window.call(
+        "input",
+        json!({"events": [{"type": "type", "text": text}], "awaitFrame": true}),
+    );
+}
+
+fn until<T>(description: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "Missing {description}"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+#[ignore = "launched as a subprocess by live_window"]
+fn fixture_agent() {
+    if env::var_os("RUSTOCO_WINDOW_FIXTURE").is_none() {
+        return;
+    }
+    let config = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap()).join("rustoco");
+    let mut input = io::stdin().lock().lines();
+    let mut read = || serde_json::from_str::<Value>(&input.next().unwrap().unwrap()).unwrap();
+    // Keep libtest output off the ACP pipe.
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/fd/3")
+        .unwrap();
+    let mut send = |mut message: Value| {
+        message["jsonrpc"] = json!("2.0");
+        writeln!(output, "{message}").unwrap();
+    };
+    let initialize = read();
+    assert_eq!(initialize["method"], "initialize");
+    send(json!({"id": initialize["id"], "result": {
+        "protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+    }}));
+    let open = read();
+    assert_eq!(open["params"]["cwd"], json!(env::current_dir().unwrap()));
+    let resumed = open["method"] == "session/resume";
+    let session = if resumed {
+        let id = fs::read_to_string(config.join("resume-id")).unwrap();
+        assert_eq!(open["params"]["sessionId"], id);
+        send(json!({"id": open["id"], "result": {}}));
+        id
+    } else {
+        assert_eq!(open["method"], "session/new");
+        let id = format!("window-session-{}", std::process::id());
+        send(json!({"id": open["id"], "result": {"sessionId": id}}));
+        id
+    };
+
+    let prompt = read();
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["sessionId"], session);
+    let reply = |text: &str| {
+        json!({"method": "session/update", "params": {
+            "sessionId": session, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+            },
+        }})
+    };
+    let reason = match (resumed, prompt["params"]["prompt"][0]["text"].as_str()) {
+        (false, Some(FIRST_PROMPT)) => {
+            send(reply(FIRST_CHUNK));
+            until("background release", || {
+                config.join("release-background").is_file().then_some(())
+            });
+            send(reply(" continued in the background"));
+            send(
+                json!({"id": "permission", "method": "session/request_permission", "params": {
+                    "sessionId": session,
+                    "toolCall": {"toolCallId": "review", "title": "Review fixture change"},
+                    "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+                }}),
+            );
+            let permission = read();
+            assert_eq!(permission["id"], "permission");
+            assert_eq!(
+                permission["result"]["outcome"],
+                json!({"outcome": "selected", "optionId": "allow"})
+            );
+            send(reply(" and was approved"));
+            let cancel = read();
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], session);
+            "cancelled"
+        }
+        (false, Some(SECOND_PROMPT)) => {
+            send(reply(SECOND_REPLY));
+            "end_turn"
+        }
+        (true, Some(RESUME_PROMPT)) => {
+            send(reply(RESUMED_REPLY));
+            "end_turn"
+        }
+        (_, text) => panic!("unexpected fixture prompt {text:?}, resumed={resumed}"),
+    };
+    send(json!({"id": prompt["id"], "result": {"stopReason": reason}}));
+    assert!(
+        input.next().is_none(),
+        "unexpected command after fixture turn"
+    );
+}
