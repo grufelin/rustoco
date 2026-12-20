@@ -378,27 +378,26 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
-        let pending = self.pending_prompt.take();
-        if pending.is_some() {
-            self.failed_prompt = pending;
+        if let Some(prompt) = self.pending_prompt.take() {
+            self.failed_prompt = Some(prompt);
         }
-        if self.path.is_some() && self.client.is_some() {
+        self.shutdown();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.pending_prompt = None;
+        if let Some(mut client) = self.client.take() {
+            if self.phase == Phase::Running {
+                let _ = client.cancel();
+            }
             let mut outcome = PollOutcome::default();
-            while let Some(event) = self.client.as_ref().and_then(Client::receive) {
-                if matches!(event, Event::Failed(_) | Event::Permission(_)) {
-                    continue;
+            for event in client.stop_and_drain() {
+                if !matches!(event, Event::Failed(_) | Event::Permission(_)) {
+                    self.apply(event, &mut outcome);
                 }
-                self.apply(event, &mut outcome);
             }
         }
-        let should_save = (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
-            && self.path.is_some();
-        if self.phase == Phase::Running
-            && let Some(client) = self.client.as_mut()
-        {
-            let _ = client.cancel();
-        }
-        self.client = None;
+        self.settle_tools("cancelled");
         self.requests.clear();
         self.prompt_capabilities = PromptCapabilities::default();
         self.available_commands.clear();
@@ -406,7 +405,7 @@ impl Session {
         self.in_flight_config = None;
         self.startup_config_queue.clear();
         self.turn_started = None;
-        if should_save {
+        if self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping) {
             self.save();
         }
         self.phase = if self.path.is_some() {
@@ -416,56 +415,34 @@ impl Session {
         };
     }
 
-    pub fn shutdown(&mut self) {
-        self.pending_prompt = None;
-        if self.path.is_some() && self.client.is_some() {
-            let mut outcome = PollOutcome::default();
-            while let Some(event) = self.client.as_ref().and_then(Client::receive) {
-                if matches!(event, Event::Failed(_) | Event::Permission(_)) {
-                    continue;
-                }
-                self.apply(event, &mut outcome);
-            }
-        }
-        let should_save = (self.dirty || matches!(self.phase, Phase::Running | Phase::Stopping))
-            && self.path.is_some();
-        if self.phase == Phase::Running
-            && let Some(client) = self.client.as_mut()
-        {
-            let _ = client.cancel();
-        }
-        self.client = None;
-        self.requests.clear();
-        self.prompt_capabilities = PromptCapabilities::default();
-        self.available_commands.clear();
-        self.config_options.clear();
-        self.in_flight_config = None;
-        self.startup_config_queue.clear();
-        self.turn_started = None;
-        if should_save {
-            self.save();
-        }
-    }
-
     pub fn stop_and_delete(&mut self, store: &Store) -> Result<(), String> {
-        self.client = None;
-        self.requests.clear();
-        self.prompt_capabilities = PromptCapabilities::default();
-        self.available_commands.clear();
-        self.config_options.clear();
-        self.in_flight_config = None;
-        self.startup_config_queue.clear();
-        self.pending_prompt = None;
-        self.failed_prompt = None;
-        self.turn_started = None;
-        self.dirty = false;
-        self.phase = Phase::Draft;
-        if let Some(path) = self.path.take() {
+        self.stop();
+        if let Some(path) = self.path.as_deref() {
             store
-                .delete_session(&path)
+                .delete_session(path)
                 .map_err(|e| format!("Delete session: {e}"))?;
         }
+        self.path = None;
+        self.phase = Phase::Draft;
+        self.failed_prompt = None;
+        self.dirty = false;
         Ok(())
+    }
+
+    fn settle_tools(&mut self, status: &str) {
+        if !matches!(self.phase, Phase::Running | Phase::Stopping) {
+            return;
+        }
+        for index in (0..self.history.messages.len()).rev() {
+            match &mut self.history.messages[index] {
+                Message::User(_) | Message::TurnEnd { .. } => break,
+                Message::Tool { status: old, .. } if unfinished_tool(old) => {
+                    *old = status.into();
+                    self.touch_message(index);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn client(&mut self) -> Result<&mut Client, String> {
@@ -556,6 +533,7 @@ impl Session {
         }
         self.client()?.cancel()?;
         self.requests.clear();
+        self.settle_tools("cancelled");
         self.phase = Phase::Stopping;
         Ok(())
     }
@@ -580,6 +558,7 @@ impl Session {
                     | Event::ConfigOptions(_)
                     | Event::ConfigChanged { .. }
                     | Event::CurrentMode(_)
+                    | Event::PromptFailed(_)
                     | Event::Finished(_)
                     | Event::Failed(_)
                     | Event::Permission(_)
@@ -658,13 +637,29 @@ impl Session {
             return;
         }
         let mut entries: Vec<(String, String)> = defaults.into_iter().collect();
-        entries.sort_by_key(|(key, _)| match key.as_str() {
-            "model" => (0u8, key.clone()),
-            "mode" => (1u8, key.clone()),
-            "thought_level" => (2u8, key.clone()),
-            _ => (3u8, key.clone()),
+        entries.sort_by_key(|(key, _)| {
+            match self
+                .default_option(key)
+                .and_then(ConfigOption::effective_category)
+            {
+                Some("model") => 0,
+                Some("mode") => 1,
+                Some("thought_level") => 2,
+                _ => 3,
+            }
         });
         self.startup_config_queue.extend(entries);
+    }
+
+    fn default_option(&self, key: &str) -> Option<&ConfigOption> {
+        self.config_options
+            .iter()
+            .find(|opt| opt.id == key)
+            .or_else(|| {
+                self.config_options
+                    .iter()
+                    .find(|opt| opt.effective_category() == Some(key))
+            })
     }
 
     fn advance_desired_defaults(&mut self, outcome: &mut PollOutcome) {
@@ -672,16 +667,7 @@ impl Session {
             let Some((saved_key, saved_value)) = self.startup_config_queue.pop_front() else {
                 break;
             };
-            let matched = self
-                .config_options
-                .iter()
-                .find(|opt| opt.id == saved_key)
-                .or_else(|| {
-                    self.config_options
-                        .iter()
-                        .find(|opt| opt.effective_category() == Some(saved_key.as_str()))
-                })
-                .cloned();
+            let matched = self.default_option(&saved_key).cloned();
             let Some(option) = matched else {
                 continue;
             };
@@ -793,7 +779,19 @@ impl Session {
                 self.advance_desired_defaults(outcome);
                 self.dispatch_pending_prompt(outcome);
             }
+            Event::PermissionCancelled(id) => self.requests.retain(|p| p.id != id),
+            Event::PromptFailed(error) => {
+                self.settle_tools("cancelled");
+                self.requests.clear();
+                self.turn_started = None;
+                self.phase = Phase::Ready;
+                self.history.messages.push(Message::Notice(error.clone()));
+                self.touch_message(self.history.messages.len() - 1);
+                self.history.updated_at = now_millis();
+                outcome.prompt_error = Some(error);
+            }
             Event::Failed(error) => {
+                self.settle_tools("cancelled");
                 let stderr = self.client.as_ref().map(Client::stderr).unwrap_or_default();
                 self.requests.clear();
                 self.prompt_capabilities = PromptCapabilities::default();
@@ -816,6 +814,11 @@ impl Session {
                 }
             }
             Event::Finished(reason) => {
+                self.settle_tools(if reason == "cancelled" || self.phase == Phase::Stopping {
+                    "cancelled"
+                } else {
+                    "completed"
+                });
                 self.requests.clear();
                 let duration_ms = self
                     .turn_started
@@ -944,7 +947,10 @@ impl Session {
                         if let Some(new_kind) = update.kind {
                             *kind = Some(new_kind);
                         }
-                        if let Some(new_status) = update.status {
+                        if let Some(new_status) = update.status
+                            && !(matches!(status.as_str(), "completed" | "failed")
+                                && unfinished_tool(&new_status))
+                        {
                             *status = new_status;
                         }
                         if let Some(new_locations) = locations {
@@ -988,6 +994,10 @@ impl Session {
             }
         }
     }
+}
+
+fn unfinished_tool(status: &str) -> bool {
+    matches!(status, "pending" | "in_progress" | "running")
 }
 
 fn default_tool_title(kind: Option<&str>) -> String {
@@ -1717,4 +1727,268 @@ fn session_tracks_capabilities_commands_and_preserves_submission_on_capability_e
         session.history.messages.first(),
         Some(Message::User(m)) if m.text == "Text fallback" && m.attachments.is_empty()
     ));
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use std::{fs, thread, time::Duration};
+
+    fn scripted_turn(store: &Store, body: &str) -> Session {
+        let script = format!(
+            r#"
+read _
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read _
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s"}}}}'
+read _
+permission() {{
+    printf '{{"jsonrpc":"2.0","id":"%s","method":"session/request_permission","params":{{"sessionId":"s","toolCall":{{"toolCallId":"t"}},"options":[{{"optionId":"allow","name":"Allow"}}]}}}}\n' "$1"
+}}
+update() {{
+    printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":%s}}}}\n' "$1"
+}}
+{body}
+"#
+        );
+        let agent = Agent {
+            name: "Scripted".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+        };
+        let mut session = Session::draft(store.0.clone(), agent.name.clone());
+        session
+            .start_with_prompt(store, &agent, "first", || {})
+            .unwrap();
+        session
+    }
+
+    fn poll_until(
+        session: &mut Session,
+        done: impl Fn(&Session, &PollOutcome) -> bool,
+    ) -> PollOutcome {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let outcome = session.poll();
+            if done(session, &outcome) {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "phase: {:?}, requests: {:?}",
+                session.phase,
+                session.requests
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn withdrawn_permissions_leave_next_answerable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().into());
+        let mut session = scripted_turn(
+            &store,
+            r#"
+permission first
+permission second
+permission third
+echo '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"third"}}'
+echo '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"first"}}'
+read third
+read first
+read second
+case "$third $first $second" in
+    *third*cancelled*first*cancelled*second*selected*) echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+esac
+read _
+"#,
+        );
+        poll_until(&mut session, |s, _| {
+            s.requests.len() == 1 && s.requests[0].id == "second"
+        });
+        session.answer("second".into(), Some("allow")).unwrap();
+        poll_until(&mut session, |_, out| out.completed_turn);
+        assert!(session.requests.is_empty());
+    }
+
+    #[test]
+    fn prompt_errors_allow_followup_and_preserve_terminal_tool_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().into());
+        let mut session = scripted_turn(
+            &store,
+            r#"
+update '{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"failed"}'
+update '{"sessionUpdate":"tool_call","toolCallId":"t","title":"late"}'
+update '{"sessionUpdate":"tool_call","toolCallId":"t","title":"duplicate","status":"pending"}'
+update '{"sessionUpdate":"tool_call","toolCallId":"u"}'
+echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Try again"}}'
+read _
+echo '{"jsonrpc":"2.0","id":4,"result":{}}'
+read _
+update '{"sessionUpdate":"tool_call","toolCallId":"v","status":"running"}'
+echo '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+read _
+"#,
+        );
+        for (error, prompt) in [("Try again", "second"), ("stopReason", "third")] {
+            let outcome = poll_until(&mut session, |_, out| out.prompt_error.is_some());
+            assert!(outcome.prompt_error.unwrap().contains(error));
+            assert_eq!(session.phase, Phase::Ready);
+            assert!(session.turn_started.is_none());
+            session.prompt(prompt).unwrap();
+        }
+        poll_until(&mut session, |_, out| out.completed_turn);
+        let statuses: Vec<_> = session
+            .history
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool { status, .. } => Some(status.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, ["failed", "cancelled", "completed"]);
+    }
+
+    #[test]
+    fn agent_exit_with_inherited_pipes_clears_permission_and_settles_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().into());
+        let mut session = scripted_turn(
+            &store,
+            r#"
+sleep 30 &
+echo $! > helper.pid
+update '{"sessionUpdate":"tool_call","toolCallId":"t","status":"in_progress"}'
+permission first
+echo "lost agent" >&2
+exit 9
+"#,
+        );
+        poll_until(&mut session, |_, out| out.failed);
+        assert!(
+            matches!(&session.phase, Phase::Disconnected { error, stderr } if error.contains("exit status: 9") && stderr.contains("lost agent"))
+        );
+        assert!(session.requests.is_empty());
+        let pid = fs::read_to_string(dir.path().join("helper.pid")).unwrap();
+        crate::platform::assert_process_dead(pid.trim());
+        let history = store.histories().unwrap().pop().unwrap().1.unwrap();
+        assert!(
+            matches!(&history.messages[1], Message::Tool { status, .. } if status == "cancelled")
+        );
+    }
+
+    #[test]
+    fn cancelled_turn_reloads_with_settled_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().into());
+        let mut session = scripted_turn(
+            &store,
+            r#"
+update '{"sessionUpdate":"tool_call","toolCallId":"t"}'
+permission first
+read _
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+read _
+"#,
+        );
+        poll_until(&mut session, |s, _| !s.requests.is_empty());
+        session.cancel().unwrap();
+        poll_until(&mut session, |_, out| out.completed_turn);
+        let history = store.histories().unwrap().pop().unwrap().1.unwrap();
+        assert!(
+            matches!(&history.messages[1], Message::Tool { status, .. } if status == "cancelled")
+        );
+    }
+
+    #[test]
+    fn stop_and_shutdown_checkpoint_queued_output_from_streaming_agent() {
+        for stop in [Session::stop, Session::shutdown] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store(dir.path().into());
+            let mut session = scripted_turn(
+                &store,
+                r#"
+while [ ! -f start ]; do sleep 0.01; done
+update '{"sessionUpdate":"tool_call","toolCallId":"t","status":"running"}'
+update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"buffered"}}'
+touch streaming
+while :; do update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}'; done
+"#,
+            );
+            poll_until(&mut session, |s, _| s.phase == Phase::Running);
+            fs::write(dir.path().join("start"), "").unwrap();
+            let start = Instant::now();
+            while !dir.path().join("streaming").exists() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::yield_now();
+            }
+            stop(&mut session);
+            assert!(start.elapsed() < Duration::from_secs(3));
+            let history = store.histories().unwrap().pop().unwrap().1.unwrap();
+            assert!(
+                matches!(&history.messages[1], Message::Tool { status, .. } if status == "cancelled")
+            );
+            assert!(
+                matches!(&history.messages[2], Message::Assistant(text) if text.starts_with("buffered"))
+            );
+        }
+    }
+
+    #[test]
+    fn failed_delete_keeps_saved_session_and_retry_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().into());
+        let mut session = scripted_turn(&store, "read _");
+        poll_until(&mut session, |s, _| s.phase == Phase::Running);
+        let path = session.path.clone().unwrap();
+        let backup = path.with_extension("bak");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(session.stop_and_delete(&store).is_err());
+        assert_eq!(session.phase, Phase::Saved);
+        assert_eq!(session.path.as_ref(), Some(&path));
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, &path).unwrap();
+        session.rename("Recovered").unwrap();
+        assert_eq!(
+            store.histories().unwrap().pop().unwrap().1.unwrap().title,
+            "Recovered"
+        );
+        session.stop_and_delete(&store).unwrap();
+        drop(session);
+        assert!(store.histories().unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_orders_provider_ids_by_advertised_category() {
+        let mut session = Session::draft("/tmp".into(), "Test".into());
+        for (id, category, saved) in [
+            ("a_effort", "thought_level", "a_effort"),
+            ("b_mode", "mode", "mode"),
+            ("provider_model", "model", "provider_model"),
+        ] {
+            session.config_options.push(ConfigOption {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                category: Some(category.into()),
+                current_value: "old".into(),
+                choices: vec![],
+                source: ConfigOptionSource::ConfigOption,
+            });
+            session.desired_defaults.insert(saved.into(), "new".into());
+        }
+        session.queue_desired_defaults();
+        assert_eq!(
+            session
+                .startup_config_queue
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["provider_model", "mode", "a_effort"]
+        );
+    }
 }

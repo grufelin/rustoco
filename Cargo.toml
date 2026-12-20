@@ -14,6 +14,7 @@ path = "src/bin/rustoco-simulator.rs"
 required-features = ["simulation"]
 
 [dependencies]
+rustix = { version = "1", features = ["process"] }
 rusqlite = { version = "0.41.1", optional = true, features = ["bundled"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc" }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "a75c68af4d2df3d65bfa095c5145a4c4af1cdbfc", default-features = false, features = ["markdown"] }

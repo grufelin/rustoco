@@ -66,7 +66,7 @@ fn prompt_permission_and_cancellation_over_stdio() {
             id: "edit".into(),
             title: Some("Change file".into()),
             kind: None,
-            status: Some("pending".into()),
+            status: None,
             locations: None,
             content: None,
             raw_input: None,
@@ -119,7 +119,7 @@ fn prompt_permission_and_cancellation_over_stdio() {
     client.prompt("retry").unwrap();
     assert_eq!(
         event(&client, &wakes),
-        Event::Failed("ACP session/prompt: Try again (-32603)".into())
+        Event::PromptFailed("ACP session/prompt: Try again (-32603)".into())
     );
     client.prompt("recovered").unwrap();
     assert_eq!(event(&client, &wakes), Event::Finished("end_turn".into()));
@@ -460,7 +460,7 @@ fn decodes_plan_updates_including_clear_and_unknown_fields() {
 
 #[test]
 fn decodes_rich_tool_calls_diffs_partial_patches_and_ignores_unknowns() {
-    // Rich initial tool_call with kind, locations, rawInput, and default pending status.
+    // Rich initial tool_call with kind, locations, rawInput, and omitted status.
     assert_eq!(
         session::update_event(&json!({
             "sessionUpdate": "tool_call",
@@ -478,7 +478,7 @@ fn decodes_rich_tool_calls_diffs_partial_patches_and_ignores_unknowns() {
             id: "call-1".into(),
             title: Some("Run cargo test".into()),
             kind: Some("execute".into()),
-            status: Some("pending".into()),
+            status: None,
             locations: Some(vec![
                 ToolLocation {
                     path: "src/main.rs".into(),
@@ -1462,7 +1462,7 @@ fn probe_agent_reports_success_and_reaps_child() {
     let pid_file = dir.path().join("probe.pid");
     let script = format!(
         concat!(
-            "echo $$ > {};",
+            "sleep 30 & echo $$ $! > {};",
             "read _;",
             r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"MockAgent","version":"0.2"}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}},"promptCapabilities":{{"image":true}}}}}}}}';"#,
             "sleep 30"
@@ -1490,7 +1490,9 @@ fn probe_agent_reports_success_and_reaps_child() {
     );
 
     let pid = std::fs::read_to_string(&pid_file).unwrap();
-    let proc_dir = Path::new("/proc").join(pid.trim());
+    let (leader, helper) = pid.trim().split_once(' ').unwrap();
+    crate::platform::assert_process_dead(helper);
+    let proc_dir = Path::new("/proc").join(leader);
     assert!(
         !proc_dir.exists(),
         "probe child should be reaped before result is delivered"
@@ -1562,7 +1564,7 @@ fn probe_agent_times_out_and_reaps_or_reaps_on_drop() {
 
     // 2. Dropping an in-flight probe cancels and reaps immediately.
     let drop_pid_file = dir.path().join("drop.pid");
-    let drop_script = format!("echo $$ > {}; exec sleep 30", drop_pid_file.display());
+    let drop_script = format!("sleep 30 & echo $$ $! > {}; wait", drop_pid_file.display());
     let probe = AgentProbe::start(
         "/bin/sh".into(),
         vec!["-c".into(), drop_script],
@@ -1579,8 +1581,28 @@ fn probe_agent_times_out_and_reaps_or_reaps_on_drop() {
         assert!(Instant::now() < deadline, "probe child did not write pid");
         std::thread::sleep(Duration::from_millis(10));
     };
-    let proc_dir = Path::new("/proc").join(&pid);
+    let (pid, helper) = pid.split_once(' ').unwrap();
+    let proc_dir = Path::new("/proc").join(pid);
     assert!(proc_dir.exists());
     drop(probe);
+    crate::platform::assert_process_dead(helper);
     assert!(!proc_dir.exists(), "dropping AgentProbe should reap child");
+}
+
+#[test]
+fn probe_limits_unterminated_stdout() {
+    let (wake, wakes) = mpsc::channel();
+    let probe = AgentProbe::start(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "read _; head -c 300000 /dev/zero; sleep 30".into(),
+        ],
+        Duration::from_secs(3),
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    let error = wait_probe(&probe, &wakes).unwrap_err();
+    assert!(error.message.contains("exceeds"), "{error:?}");
 }

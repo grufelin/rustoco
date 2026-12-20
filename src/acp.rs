@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -20,9 +20,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::platform;
 use serde_json::{Value, json};
 use session::Session;
 
+const MAX_PROBE_LINE_BYTES: usize = 256 * 1024;
 const DEFAULT_STDERR_MAX_LINES: usize = 500;
 const DEFAULT_STDERR_MAX_BYTES: usize = 64 * 1024;
 const STDERR_TRUNCATED_BANNER: &str = "[earlier stderr output truncated]\n";
@@ -221,7 +223,9 @@ pub enum Event {
     Plan(Vec<PlanEntry>),
     Tool(ToolUpdate),
     Permission(PermissionRequest),
+    PermissionCancelled(Value),
     Finished(String),
+    PromptFailed(String),
     Failed(String),
 }
 
@@ -396,7 +400,7 @@ impl Client {
             .ok_or("ACP working directory must be valid UTF-8")?;
         let (outgoing, writes) = mpsc::channel();
         let session = Session::initialize(outgoing, cwd, resume)?;
-        let mut child = Command::new(program)
+        let mut child = platform::agent_command(program)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -404,6 +408,7 @@ impl Client {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("start ACP agent {program}: {error}"))?;
+        let pid = child.id();
         let stdin = child.stdin.take().expect("piped agent stdin");
         let stdout = child.stdout.take().expect("piped agent stdout");
         let stderr = child.stderr.take().expect("piped agent stderr");
@@ -417,6 +422,9 @@ impl Client {
                     closed: false,
                 }),
                 stderr_done: Condvar::new(),
+                stdout_closed: Mutex::new(false),
+                stdout_done: Condvar::new(),
+                stopping: AtomicBool::new(false),
                 events: event_sender,
                 wake: Box::new(wake),
             }),
@@ -431,14 +439,41 @@ impl Client {
         let connection = Arc::downgrade(&client.connection);
         thread::Builder::new()
             .name("acp-stdout".into())
-            .spawn(move || Connection::read(connection, stdout))
+            .spawn(move || {
+                Connection::read(connection.clone(), stdout);
+                if let Some(connection) = connection.upgrade() {
+                    *connection.stdout_closed.lock().unwrap() = true;
+                    connection.stdout_done.notify_all();
+                }
+            })
             .map_err(|error| format!("start ACP reader: {error}"))?;
         let connection = Arc::downgrade(&client.connection);
         thread::Builder::new()
             .name("acp-stdin".into())
             .spawn(move || Connection::write(connection, stdin, writes))
             .map_err(|error| format!("start ACP writer: {error}"))?;
+        let connection = Arc::downgrade(&client.connection);
+        thread::Builder::new()
+            .name("acp-exit".into())
+            .spawn(move || {
+                if platform::wait_for_agent_exit(pid, true)
+                    && let Some(connection) = connection.upgrade()
+                {
+                    connection.wait_stdout();
+                    connection.fail_on_exit("ACP agent exited".into());
+                }
+            })
+            .map_err(|error| format!("start ACP exit monitor: {error}"))?;
         Ok(client)
+    }
+
+    pub fn stop_and_drain(&mut self) -> impl Iterator<Item = Event> + '_ {
+        // Stop the producer first, then let the reader finish any buffered lines.
+        self.connection.stopping.store(true, Ordering::SeqCst);
+        self.connection.reap();
+        self.connection.wait_stdout();
+        self.connection.session.lock().unwrap().take();
+        self.events.try_iter()
     }
 
     /// Returns the next queued event without waiting for the agent.
@@ -503,6 +538,30 @@ impl Drop for Client {
     }
 }
 
+// A pipe can close just before the process becomes waitable. Prefer its
+// exit status over a generic EOF or broken pipe diagnostic.
+fn agent_exit_message(child: &Mutex<Option<Child>>, fallback: String) -> String {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        {
+            let mut guard = child.lock().unwrap();
+            let Some(agent) = guard.as_ref() else { break };
+            if platform::wait_for_agent_exit(agent.id(), false) {
+                let mut agent = guard.take().unwrap();
+                if let Ok(status) = platform::reap_agent(&mut agent) {
+                    return format!("ACP agent exited ({status})");
+                }
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    fallback
+}
+
 struct StderrState {
     buffer: StderrBuffer,
     closed: bool,
@@ -515,6 +574,9 @@ struct Connection {
     child: Mutex<Option<Child>>,
     stderr: Mutex<StderrState>,
     stderr_done: Condvar,
+    stdout_closed: Mutex<bool>,
+    stdout_done: Condvar,
+    stopping: AtomicBool,
     events: mpsc::Sender<Event>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -554,20 +616,19 @@ impl Connection {
         }
     }
 
-    fn wait_child_exit_briefly(&self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let status = {
-                let mut guard = self.child.lock().unwrap();
-                guard
-                    .as_mut()
-                    .and_then(|child| child.try_wait().ok().flatten())
-            };
-            if status.is_some() || Instant::now() >= deadline {
-                return status;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+    fn wait_stdout(&self) {
+        let _ = self
+            .stdout_done
+            .wait_timeout_while(
+                self.stdout_closed.lock().unwrap(),
+                Duration::from_millis(150),
+                |closed| !*closed,
+            )
+            .unwrap();
+    }
+
+    fn fail_on_exit(&self, fallback: String) {
+        self.fail(|| agent_exit_message(&self.child, fallback));
     }
 
     fn read_stderr(connection: Weak<Self>, mut stderr: ChildStderr) {
@@ -611,13 +672,7 @@ impl Connection {
             };
             match read {
                 Ok(0) => {
-                    connection.wait_stderr(Duration::from_millis(150));
-                    let status = connection.wait_child_exit_briefly(Duration::from_millis(50));
-                    let message = match status {
-                        Some(status) => format!("ACP agent exited ({status})"),
-                        None => "ACP agent closed stdout".into(),
-                    };
-                    connection.fail(message);
+                    connection.fail_on_exit("ACP agent closed stdout".into());
                     break;
                 }
                 Ok(_) => match serde_json::from_str(&line) {
@@ -627,12 +682,12 @@ impl Connection {
                         }
                     }
                     Err(error) => {
-                        connection.fail(format!("invalid ACP message: {error}"));
+                        connection.fail(|| format!("invalid ACP message: {error}"));
                         break;
                     }
                 },
                 Err(error) => {
-                    connection.fail(format!("read ACP stdout: {error}"));
+                    connection.fail(|| format!("read ACP stdout: {error}"));
                     break;
                 }
             }
@@ -645,27 +700,21 @@ impl Connection {
         let Some(session) = state.as_mut() else {
             return false;
         };
-        let connected = match session.message(&message, &mut events) {
-            Ok(()) => true,
-            Err(error) => {
-                state.take();
-                events.push(Event::Failed(error));
-                false
-            }
-        };
-        drop(state);
-        if !connected {
-            self.reap();
-            self.wait_stderr(Duration::from_millis(100));
-        }
+        let result = session.message(&message, &mut events);
         let wake = !events.is_empty();
+        // Publish the batch before stop_and_drain can close the session.
         for event in events {
             let _ = self.events.send(event);
         }
-        if wake {
+        drop(state);
+        if let Err(error) = result {
+            self.fail(|| error);
+            return false;
+        }
+        if wake && !self.stopping.load(Ordering::SeqCst) {
             (self.wake)();
         }
-        connected
+        true
     }
 
     fn write(connection: Weak<Self>, mut stdin: ChildStdin, writes: mpsc::Receiver<Value>) {
@@ -674,17 +723,24 @@ impl Connection {
             line.push('\n');
             if let Err(error) = stdin.write_all(line.as_bytes()) {
                 if let Some(connection) = connection.upgrade() {
-                    connection.fail(format!("write ACP stdin: {error}"));
+                    connection.wait_stdout();
+                    connection.fail_on_exit(format!("write ACP stdin: {error}"));
                 }
                 break;
             }
         }
     }
 
-    fn fail(&self, error: String) {
+    // Only the first of EOF, a write failure or the exit monitor collects the
+    // status and reports failure. Keep pipe waits outside the session lock.
+    fn fail(&self, error: impl FnOnce() -> String) {
         let mut state = self.session.lock().unwrap();
         if state.take().is_some() {
             drop(state);
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let error = error();
             self.reap();
             self.wait_stderr(Duration::from_millis(100));
             let _ = self.events.send(Event::Failed(error));
@@ -694,8 +750,7 @@ impl Connection {
 
     fn reap(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = platform::reap_agent(&mut child);
         }
     }
 }
@@ -772,26 +827,9 @@ impl ProbeState {
         self.stderr.lock().unwrap().buffer.snapshot()
     }
 
-    fn wait_child_exit_briefly(&self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let status = {
-                let mut guard = self.child.lock().unwrap();
-                guard
-                    .as_mut()
-                    .and_then(|child| child.try_wait().ok().flatten())
-            };
-            if status.is_some() || Instant::now() >= deadline {
-                return status;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     fn reap(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = platform::reap_agent(&mut child);
         }
     }
 }
@@ -914,7 +952,7 @@ fn run_probe(
             stderr: String::new(),
         });
     }
-    let mut child = Command::new(program)
+    let mut child = platform::agent_command(program)
         .args(args)
         .current_dir(temp_dir.path())
         .stdin(Stdio::piped())
@@ -931,8 +969,7 @@ fn run_probe(
     {
         let mut guard = state.child.lock().unwrap();
         if state.cancelled.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = platform::reap_agent(&mut child);
             return Err(ProbeError {
                 message: "Connection test cancelled".into(),
                 stderr: String::new(),
@@ -984,10 +1021,14 @@ fn run_probe(
         .write_all(line.as_bytes())
         .and_then(|()| stdin.flush())
     {
+        let message = agent_exit_message(
+            &state.child,
+            format!("Failed to send ACP initialize: {error}"),
+        );
         state.reap();
         state.wait_stderr(Duration::from_millis(150));
         return Err(ProbeError {
-            message: format!("Failed to send ACP initialize: {error}"),
+            message,
             stderr: state.stderr_snapshot(),
         });
     }
@@ -1001,15 +1042,23 @@ fn run_probe(
             let mut line = String::new();
             loop {
                 line.clear();
-                match stdout.read_line(&mut line) {
+                match stdout
+                    .by_ref()
+                    .take(MAX_PROBE_LINE_BYTES as u64 + 1)
+                    .read_line(&mut line)
+                {
+                    Ok(n) if n > MAX_PROBE_LINE_BYTES => {
+                        let _ = io_tx.send(Err(format!(
+                            "ACP probe line exceeds {MAX_PROBE_LINE_BYTES} bytes"
+                        )));
+                        break;
+                    }
                     Ok(0) => {
                         reader_state.wait_stderr(Duration::from_millis(150));
-                        let status =
-                            reader_state.wait_child_exit_briefly(Duration::from_millis(50));
-                        let message = match status {
-                            Some(status) => format!("ACP agent exited ({status})"),
-                            None => "ACP agent closed stdout before responding".into(),
-                        };
+                        let message = agent_exit_message(
+                            &reader_state.child,
+                            "ACP agent closed stdout before responding".into(),
+                        );
                         let _ = io_tx.send(Err(message));
                         break;
                     }
@@ -1277,6 +1326,9 @@ pub fn encode_prompt_blocks(
                     continue;
                 }
 
+                if !meta.is_file() {
+                    return Err(format!("Attachment {name} is not a regular file."));
+                }
                 let size = meta.len();
                 if capabilities.embedded_context {
                     let remaining = MAX_TOTAL_EMBEDDED_BYTES.saturating_sub(total_embedded);

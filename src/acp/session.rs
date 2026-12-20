@@ -285,6 +285,7 @@ impl Session {
             {
                 self.rpc.permission(id, None)?;
                 turn.permissions.remove(index);
+                events.push(Event::PermissionCancelled(id.clone()));
             }
             return Ok(());
         }
@@ -435,7 +436,7 @@ impl Session {
                 });
                 events.push(match result {
                     Ok(reason) => Event::Finished(reason.to_owned()),
-                    Err(error) => Event::Failed(error),
+                    Err(error) => Event::PromptFailed(error),
                 });
             }
             _ => {}
@@ -918,10 +919,7 @@ pub(super) fn update_event(update: &Value) -> Option<Event> {
             id: update["toolCallId"].as_str()?.to_owned(),
             title: update["title"].as_str().map(str::to_owned),
             kind: update["kind"].as_str().map(str::to_owned),
-            status: update["status"]
-                .as_str()
-                .or((kind == "tool_call").then_some("pending"))
-                .map(str::to_owned),
+            status: update["status"].as_str().map(str::to_owned),
             locations: tool_locations(update),
             content: tool_content(update),
             raw_input: raw_field(update, "rawInput"),

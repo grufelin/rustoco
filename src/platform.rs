@@ -1,9 +1,43 @@
 //! Linux conventions for private application files and executable discovery.
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
     env,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
 };
+
+/// Each agent owns a process group so launchers and their helpers share a lifetime.
+pub fn agent_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+// Keep the leader waitable until group teardown, so its PID cannot be reused.
+pub fn wait_for_agent_exit(pid: u32, blocking: bool) -> bool {
+    let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    if !blocking {
+        options |= WaitIdOptions::NOHANG;
+    }
+    let id = WaitId::Pid(Pid::from_raw(pid as i32).unwrap());
+    loop {
+        match waitid(id.clone(), options) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => return matches!(result, Ok(Some(_))),
+        }
+    }
+}
+
+pub fn reap_agent(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    if kill_process_group(Pid::from_child(child), Signal::KILL).is_err() {
+        let _ = child.kill();
+    }
+    child.wait()
+}
 
 pub fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
@@ -176,4 +210,21 @@ pub fn pick_files(initial: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     }
 
     Err("No file picker found (install zenity or kdialog), or enter a file path below.".into())
+}
+
+#[cfg(test)]
+pub fn assert_process_dead(pid: &str) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // Orphaned grandchildren can remain zombies until init collects them.
+        if stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.starts_with("Z "))
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "process {pid} still alive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
