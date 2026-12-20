@@ -6,6 +6,7 @@ use rune::TextEdit;
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -141,16 +142,17 @@ pub fn extract_file_mentions(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
                     .next_back()
                     .is_some_and(is_mention_boundary);
             if valid_boundary {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() {
-                    let ch = text[end..].chars().next().unwrap();
-                    if ch.is_whitespace() {
-                        break;
-                    }
-                    end += ch.len_utf8();
-                }
-                let raw = &text[start..end];
+                let rest = &text[i + 1..];
+                let (raw, end) = if let Some(quoted) = rest.strip_prefix('"') {
+                    let Some((raw, _)) = quoted.split_once('"') else {
+                        i += 1;
+                        continue;
+                    };
+                    (raw, i + raw.len() + 3)
+                } else {
+                    let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    (&rest[..len], i + 1 + len)
+                };
                 if let Some((display, canonical)) = resolve_mention_candidate(raw, cwd)
                     && seen.insert(canonical.clone())
                 {
@@ -167,15 +169,19 @@ pub fn extract_file_mentions(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn resolve_mention_candidate(raw: &str, cwd: &Path) -> Option<(String, PathBuf)> {
+    let root = cwd.canonicalize().ok()?;
     let mut candidate = raw;
     while !candidate.is_empty() {
         let trimmed = candidate.trim_end_matches('/');
-        if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
-            let joined = cwd.join(trimmed);
-            if joined.exists() {
-                let canonical = joined.canonicalize().unwrap_or(joined);
-                return Some((trimmed.to_owned(), canonical));
+        if !trimmed.is_empty()
+            && !Path::new(trimmed).is_absolute()
+            && let Ok(canonical) = root.join(trimmed).canonicalize()
+        {
+            if !canonical.starts_with(&root) {
+                return None;
             }
+            let meta = fs::metadata(&canonical).ok()?;
+            return (meta.is_file() || meta.is_dir()).then(|| (trimmed.to_owned(), canonical));
         }
         let Some(last) = candidate.chars().next_back() else {
             break;
@@ -242,7 +248,7 @@ fn collect_skills_dir(
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let mut children: Vec<_> = entries.flatten().collect();
+    let mut children: Vec<_> = entries.take(256).flatten().collect();
     children.sort_by_key(|e| e.file_name());
     for entry in children {
         let path = entry.path();
@@ -250,9 +256,17 @@ fn collect_skills_dir(
             continue;
         }
         let skill_md = path.join("SKILL.md");
-        let Ok(content) = fs::read_to_string(&skill_md) else {
+        if !fs::metadata(&skill_md).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&skill_md) else {
             continue;
         };
+        let mut bytes = Vec::new();
+        if file.take(8192).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&bytes);
         let fallback_name = entry.file_name().to_string_lossy().into_owned();
         let (parsed_name, description) = parse_skill_frontmatter(&content);
         let name = parsed_name
@@ -469,6 +483,74 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].0, "src/main.rs");
         assert_eq!(mentions[0].1, main_rs.canonicalize().unwrap());
+
+        // An unclosed quoted mention must not suppress later mentions.
+        let after_unclosed =
+            extract_file_mentions("Check @\"unclosed quote and @src/main.rs", dir.path());
+        assert_eq!(after_unclosed.len(), 1);
+        assert_eq!(after_unclosed[0].0, "src/main.rs");
+    }
+
+    #[test]
+    fn mentions_reject_traversal_external_links_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "private").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let fifo = root.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.join("inside"), "ok").unwrap();
+        let mentions = extract_file_mentions("@../outside.txt @link @pipe @inside", &root);
+        assert_eq!(mentions, [("inside".into(), root.join("inside"))]);
+        let file = crate::acp::PromptPart::File {
+            path: fifo,
+            name: "pipe".into(),
+            mime_type: None,
+        };
+        let caps = crate::acp::PromptCapabilities {
+            embedded_context: true,
+            ..Default::default()
+        };
+        assert!(
+            crate::acp::encode_prompt_blocks(&[file], caps)
+                .unwrap_err()
+                .contains("regular file")
+        );
+    }
+
+    #[test]
+    fn skill_discovery_skips_special_files_and_limits_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("pipe")).unwrap();
+        fs::create_dir(root.join("valid")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe/SKILL.md"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.join("valid/SKILL.md"),
+            format!(
+                "---\nname: short\n{}\ndescription: too late\n---",
+                "x".repeat(8192)
+            ),
+        )
+        .unwrap();
+        let skills = discover_skills_in_roots(&[root.into()], &[]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "short");
+        assert!(skills[0].description.is_empty());
     }
 
     #[test]

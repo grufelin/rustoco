@@ -3,10 +3,8 @@ use super::{
     transcript::{Conversation, SessionStatus, permission_kind_label},
 };
 use crate::{
-    acp::ConfigOption,
-    composer_suggest::TriggerKind,
-    session::PermissionOptionKind,
-    storage::{SavedConfig, normalize_path},
+    acp::ConfigOption, composer_suggest::TriggerKind, session::PermissionOptionKind,
+    storage::SavedConfig,
 };
 use rune::{Cx, El, Key, KeyEvent, Mods, ScrollSpec, col, el, icon, row, text};
 use rune_adwaita::icons as adw_icons;
@@ -178,6 +176,8 @@ impl App {
                 .label(format!("Project actions for {}", project.name))
                 .build(k)
                 .key(format!("project-menu-{project_id}"))
+                .keeps_text_selection()
+                .preserve_focus_on_press(true)
                 .help("Project actions")
                 .on_press(move |s: &mut App, tx: &mut Tx| s.open_project_menu(menu_id.clone(), tx));
 
@@ -393,7 +393,7 @@ impl App {
         let strong = k.c.text_strong;
         let subtitle_color = match status_kind {
             SessionStatus::NeedsPermission => k.c.warning.fg,
-            SessionStatus::Disconnected => k.c.danger.fg,
+            SessionStatus::Disconnected | SessionStatus::Error => k.c.danger.fg,
             SessionStatus::Running | SessionStatus::Unread => k.c.text_accent,
             _ => k.c.text_muted,
         };
@@ -447,6 +447,8 @@ impl App {
             .label(menu_label)
             .build(k)
             .key(format!("session-menu-{conv_id}"))
+            .keeps_text_selection()
+            .preserve_focus_on_press(true)
             .help("Session actions")
             .on_press(move |s: &mut App, tx: &mut Tx| s.open_session_menu(conv_id, tx));
 
@@ -604,7 +606,7 @@ impl App {
 
         if session.phase == Phase::Draft && c.rows.is_empty() {
             let project_name = self
-                .project_for_cwd(&h.cwd)
+                .project_for_cwd(&c.normalized_cwd)
                 .map(|p| p.name.as_str())
                 .unwrap_or("Project");
             let mut draft_panel = col()
@@ -855,6 +857,8 @@ impl App {
             .label("Attach files")
             .build(k)
             .key("composer-attach")
+            .keeps_text_selection()
+            .preserve_focus_on_press(true)
             .help("Attach files or images");
         if !attach_disabled {
             attach_btn = attach_btn.on_press(move |s: &mut App, tx: &mut Tx| {
@@ -889,7 +893,9 @@ impl App {
                         )
                 })
                 .build(k)
-                .key("composer-agent");
+                .key("composer-agent")
+                .keeps_text_selection()
+                .preserve_focus_on_press(true);
             if !disabled {
                 btn = btn.on_press(move |s: &mut App, tx: &mut Tx| {
                     s.open_composer_agent_menu(conv_id, tx);
@@ -978,7 +984,9 @@ impl App {
                         r
                     })
                     .build(k)
-                    .key(format!("composer-config-{opt_id}"));
+                    .key(format!("composer-config-{opt_id}"))
+                    .keeps_text_selection()
+                    .preserve_focus_on_press(true);
                 if !disabled {
                     btn = btn.on_press(move |s: &mut App, tx: &mut Tx| {
                         s.open_composer_config_menu(conv_id, open_id.clone(), tx);
@@ -2125,11 +2133,10 @@ impl App {
         let Some(project) = self.projects.iter().find(|p| &p.id == project_id) else {
             return el();
         };
-        let norm = normalize_path(&project.path);
         let saved_count = self
             .sessions
             .iter()
-            .filter(|c| normalize_path(&c.session.history.cwd) == norm && c.session.is_persisted())
+            .filter(|c| c.normalized_cwd == project.path && c.session.is_persisted())
             .count();
         let mut body = col()
             .gap(10.)
@@ -2159,6 +2166,25 @@ impl App {
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap(),
+            );
+        }
+        if self.sessions.iter().any(|c| {
+            c.normalized_cwd == project.path && !c.session.is_persisted() && !c.is_blank_draft()
+        }) {
+            body = body.child(
+                text("Unsent drafts stay under Other sessions until you close Rustoco.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+        if let Some(err) = &self.dialog_error {
+            body = body.child(
+                text(err)
+                    .key("dialog-error")
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
             );
         }
         body.child(
@@ -2205,6 +2231,9 @@ fn attention_dot(attention: ProjectAttention, k: &Kit, reduced: bool, key: &str)
             .label("Running"),
         ProjectAttention::Running => dot(8., k.c.bg_accent, "Running"),
         ProjectAttention::Unread => dot(7., k.c.success.fg, "Completed"),
+        ProjectAttention::Error => icon(k.glyph.circle_x, 13.)
+            .color(k.c.danger.fg)
+            .label("Error"),
         ProjectAttention::Disconnected => icon(k.glyph.circle_x, 13.)
             .color(k.c.danger.fg)
             .label("Disconnected"),
@@ -2231,6 +2260,9 @@ fn session_indicator(status: SessionStatus, k: &Kit, reduced: bool) -> El {
         SessionStatus::Connecting => dot(7., k.c.text_muted, "Connecting"),
         SessionStatus::Ready => dot(7., k.c.success.fg, "Ready"),
         SessionStatus::Unread => dot(8., k.c.success.fg, "Completed"),
+        SessionStatus::Error => icon(k.glyph.circle_x, 13.)
+            .color(k.c.danger.fg)
+            .label("Error"),
         SessionStatus::Disconnected => icon(k.glyph.circle_x, 13.)
             .color(k.c.danger.fg)
             .label("Disconnected"),

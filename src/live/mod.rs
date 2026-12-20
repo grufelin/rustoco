@@ -6,7 +6,10 @@ use crate::{
     acp::{
         MAX_IMAGE_ATTACHMENT_BYTES, PromptPart, format_byte_size, infer_mime_type, is_image_path,
     },
-    appearance::{AppearancePreference, MAX_TEXT_SIZE, MIN_TEXT_SIZE, ThemePreference},
+    appearance::{
+        AppearancePreference, AppearanceSettings, DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE, MIN_TEXT_SIZE,
+        ThemePreference,
+    },
     composer_suggest::{
         CommandSuggestion, ComposerTrigger, TriggerKind, apply_trigger_replacement, detect_trigger,
         discover_local_skills, extract_file_mentions, merge_and_filter_commands,
@@ -19,7 +22,7 @@ use crate::{
     session::{Phase, PromptSubmission, Session},
     storage::{
         Agent, AgentEntry, AttachmentKind, Project, SavedAttachment, Store, expand_user_path,
-        next_project_id, normalize_path, project_name_from_path, validate_new_project_dir,
+        next_project_id, project_name_from_path, validate_new_project_dir,
     },
 };
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods, TextEdit, Tx, Waker};
@@ -89,7 +92,8 @@ enum ProjectAttention {
     Unread = 1,
     Running = 2,
     Disconnected = 3,
-    NeedsPermission = 4,
+    Error = 4,
+    NeedsPermission = 5,
 }
 
 const DIALOG_ADD_PROJECT: Overlay = Overlay::Dialog {
@@ -216,8 +220,8 @@ impl App {
                 if !had_projects_file && !projects_load_failed && !sessions.is_empty() {
                     let mut migrated = false;
                     for conv in &sessions {
-                        let cwd = normalize_path(&conv.session.history.cwd);
-                        if !projects.iter().any(|p| normalize_path(&p.path) == cwd) {
+                        let cwd = conv.normalized_cwd.clone();
+                        if !projects.iter().any(|p| p.path == cwd) {
                             let id = next_project_id(&projects);
                             projects.push(Project {
                                 id,
@@ -346,11 +350,25 @@ impl App {
         self.agent_entries = entries;
     }
 
+    fn live_appearance(&self) -> AppearanceSettings {
+        let appearance = &self.shell.appearance;
+        AppearanceSettings {
+            theme: match appearance.scheme() {
+                rune::ColorScheme::System => ThemePreference::System,
+                rune::ColorScheme::Light => ThemePreference::Light,
+                rune::ColorScheme::Dark => ThemePreference::Dark,
+            },
+            text_size: appearance
+                .base_size()
+                .map(|size| size.round() as u16)
+                .unwrap_or(DEFAULT_TEXT_SIZE),
+            reduced_motion: appearance.reduced_motion,
+        }
+    }
+
     fn set_theme(&mut self, theme: ThemePreference, tx: &mut Tx) {
         self.shell.appearance.set_scheme(theme.color_scheme(), tx);
-        let mut next = self.appearance.saved();
-        next.theme = theme;
-        self.appearance.save(next);
+        self.appearance.save(self.live_appearance());
     }
 
     fn set_text_size(&mut self, size: u16) {
@@ -358,17 +376,13 @@ impl App {
         self.shell
             .appearance
             .set_base_size(Some(f32::from(clamped)));
-        let mut next = self.appearance.saved();
-        next.text_size = clamped;
-        self.appearance.save(next);
+        self.appearance.save(self.live_appearance());
     }
 
     fn set_reduced_motion(&mut self, reduced: bool, tx: &mut Tx) {
         self.shell.appearance.reduced_motion = Some(reduced);
         tx.settle();
-        let mut next = self.appearance.saved();
-        next.reduced_motion = Some(reduced);
-        self.appearance.save(next);
+        self.appearance.save(self.live_appearance());
     }
 
     fn active_session_id(&self) -> Option<usize> {
@@ -399,17 +413,11 @@ impl App {
     }
 
     fn project_for_cwd(&self, cwd: &Path) -> Option<&Project> {
-        let norm = normalize_path(cwd);
-        self.projects
-            .iter()
-            .find(|p| normalize_path(&p.path) == norm)
+        self.projects.iter().find(|p| p.path == cwd)
     }
 
     fn project_for_cwd_mut(&mut self, cwd: &Path) -> Option<&mut Project> {
-        let norm = normalize_path(cwd);
-        self.projects
-            .iter_mut()
-            .find(|p| normalize_path(&p.path) == norm)
+        self.projects.iter_mut().find(|p| p.path == cwd)
     }
 
     fn agent_defaults_for(&self, project: &Project, agent: &str) -> BTreeMap<String, String> {
@@ -421,29 +429,20 @@ impl App {
     }
 
     fn sessions_for_project(&self, project: &Project) -> Vec<&Conversation> {
-        let target = normalize_path(&project.path);
         let mut list: Vec<&Conversation> = self
             .sessions
             .iter()
-            .filter(|c| normalize_path(&c.session.history.cwd) == target)
+            .filter(|c| c.normalized_cwd == project.path)
             .collect();
         list.sort_by_key(|c| (Reverse(c.session.history.updated_at), Reverse(c.id)));
         list
     }
 
     fn orphan_sessions(&self) -> Vec<&Conversation> {
-        let project_paths: Vec<PathBuf> = self
-            .projects
-            .iter()
-            .map(|p| normalize_path(&p.path))
-            .collect();
         let mut list: Vec<&Conversation> = self
             .sessions
             .iter()
-            .filter(|c| {
-                let norm = normalize_path(&c.session.history.cwd);
-                !project_paths.iter().any(|p| p == &norm)
-            })
+            .filter(|c| self.project_for_cwd(&c.normalized_cwd).is_none())
             .collect();
         list.sort_by_key(|c| (Reverse(c.session.history.updated_at), Reverse(c.id)));
         list
@@ -456,6 +455,8 @@ impl App {
                     Some(ProjectAttention::NeedsPermission)
                 } else if c.session.is_active() {
                     Some(ProjectAttention::Running)
+                } else if c.last_error.is_some() {
+                    Some(ProjectAttention::Error)
                 } else if c.unread {
                     Some(ProjectAttention::Unread)
                 } else if matches!(c.session.phase, Phase::Disconnected { .. }) {
@@ -538,16 +539,11 @@ impl App {
 
     fn create_draft_in_project(&mut self, project_id: &str) -> Option<usize> {
         let project = self.projects.iter().find(|p| p.id == project_id)?.clone();
-        let norm = normalize_path(&project.path);
-        // Reuse an untouched blank draft in the same project instead of stacking blanks.
-        if let Some(existing) = self.sessions.iter().find(|c| {
-            c.session.phase == Phase::Draft
-                && !c.session.is_persisted()
-                && c.session.history.auto_title
-                && c.draft.text.trim().is_empty()
-                && c.attachments.is_empty()
-                && normalize_path(&c.session.history.cwd) == norm
-        }) {
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|c| c.is_blank_draft() && c.normalized_cwd == project.path)
+        {
             return Some(existing.id);
         }
         let agent = self.default_agent_for(&project);
@@ -576,7 +572,7 @@ impl App {
         let target_project = self
             .active_session_id()
             .and_then(|id| self.find_session(id))
-            .and_then(|c| self.project_for_cwd(&c.session.history.cwd))
+            .and_then(|c| self.project_for_cwd(&c.normalized_cwd))
             .or_else(|| self.projects.first())
             .map(|p| p.id.clone());
         match target_project {
@@ -590,6 +586,7 @@ impl App {
             return;
         };
         conv.unread = false;
+        let error = conv.last_error.take();
         let transcript = conv.transcript.clone();
         if matches!(
             self.menu_target,
@@ -606,6 +603,7 @@ impl App {
             self.shell.overlays.dismiss(tx);
         }
         self.show(Page::Session(id));
+        self.error = error;
         tx.instant();
         transcript.restore(tx);
     }
@@ -763,9 +761,7 @@ impl App {
         if self.file_picker.is_some() {
             return;
         }
-        let initial = self
-            .find_session(conv_id)
-            .map(|c| c.session.history.cwd.clone());
+        let initial = self.find_session(conv_id).map(|c| c.normalized_cwd.clone());
         let (sender, receiver) = mpsc::channel();
         let wake = self.waker.clone();
         self.file_picker = Some((conv_id, receiver));
@@ -785,10 +781,7 @@ impl App {
             self.attach_error = Some("Enter a file path".into());
             return;
         }
-        let Some(cwd) = self
-            .find_session(conv_id)
-            .map(|c| c.session.history.cwd.clone())
-        else {
+        let Some(cwd) = self.find_session(conv_id).map(|c| c.normalized_cwd.clone()) else {
             return;
         };
         let expanded = expand_user_path(&raw);
@@ -844,7 +837,7 @@ impl App {
         {
             return Ok(());
         }
-        let cwd = normalize_path(&conv.session.history.cwd);
+        let cwd = conv.normalized_cwd.clone();
         let name = canonical
             .strip_prefix(&cwd)
             .ok()
@@ -940,7 +933,7 @@ impl App {
     }
 
     fn ensure_project_index(&mut self, cwd: &Path) {
-        let root = normalize_path(cwd);
+        let root = cwd.to_path_buf();
         let fresh = self
             .project_index_cache
             .get(&root)
@@ -962,7 +955,7 @@ impl App {
     }
 
     fn ensure_local_skills(&mut self, cwd: &Path) {
-        let root = normalize_path(cwd);
+        let root = cwd.to_path_buf();
         let fresh = self
             .skills_cache
             .get(&root)
@@ -978,7 +971,7 @@ impl App {
         let Some(conv) = self.find_session(state.conv_id) else {
             return SuggestList::Commands(Vec::new());
         };
-        let root = normalize_path(&conv.session.history.cwd);
+        let root = conv.normalized_cwd.clone();
         match state.trigger.kind {
             TriggerKind::Mention => {
                 let loading = self.project_index_pending.contains_key(&root);
@@ -1016,12 +1009,10 @@ impl App {
             self.dismiss_composer_suggest(tx, false);
             return;
         };
-        let Some((trigger, cwd)) = self.find_session(conv_id).map(|conv| {
-            (
-                detect_trigger(&conv.draft),
-                conv.session.history.cwd.clone(),
-            )
-        }) else {
+        let Some((trigger, cwd)) = self
+            .find_session(conv_id)
+            .map(|conv| (detect_trigger(&conv.draft), conv.normalized_cwd.clone()))
+        else {
             self.dismiss_composer_suggest(tx, false);
             return;
         };
@@ -1097,7 +1088,11 @@ impl App {
                 let Some(entry) = items.get(index) else {
                     return false;
                 };
-                format!("@{}", entry.path)
+                if entry.path.contains(char::is_whitespace) {
+                    format!("@\"{}\"", entry.path)
+                } else {
+                    format!("@{}", entry.path)
+                }
             }
             SuggestList::Commands(items) => {
                 let Some(cmd) = items.get(index) else {
@@ -1129,19 +1124,14 @@ impl App {
                 self.dismiss_composer_suggest(tx, true);
                 true
             }
-            Key::Down if count > 0 => {
+            Key::Down | Key::Up if count > 0 => {
                 if let Some(cur) = self.suggest.as_mut() {
-                    cur.selected = (cur.selected + 1) % count;
-                }
-                true
-            }
-            Key::Up if count > 0 => {
-                if let Some(cur) = self.suggest.as_mut() {
-                    cur.selected = if cur.selected == 0 {
-                        count - 1
+                    cur.selected = if ev.key == Key::Down {
+                        (cur.selected + 1) % count
                     } else {
-                        cur.selected - 1
+                        (cur.selected + count - 1) % count
                     };
+                    tx.scroll_into_view_in("popup-body", &format!("suggest-item-{}", cur.selected));
                 }
                 true
             }
@@ -1180,25 +1170,39 @@ impl App {
             self.shell.overlays.dismiss(tx);
             return;
         };
-        let project = self.projects[pos].clone();
-        let target_path = normalize_path(&project.path);
-
-        // Stop any live agent processes in this project and discard unsent drafts.
-        // Saved transcripts remain untouched on disk and accessible under Other sessions.
+        let Some(store) = &self.store else {
+            self.dialog_error = Some("No writable config directory".into());
+            return;
+        };
+        if self.projects_load_failed {
+            self.dialog_error = Some("Fix projects.json before removing projects".into());
+            return;
+        }
+        if let Err(e) = store.projects() {
+            self.dialog_error = Some(format!("Check projects.json: {e}"));
+            return;
+        }
+        let mut updated = self.projects.clone();
+        let project = updated.remove(pos);
+        if let Err(e) = store.save_projects(&updated) {
+            self.dialog_error = Some(format!("Cannot save projects.json: {e}"));
+            return;
+        }
+        self.projects = updated;
+        self.dialog_error = None;
         let mut discarded_ids = Vec::new();
         for conv in &mut self.sessions {
-            if normalize_path(&conv.session.history.cwd) == target_path {
-                if !conv.session.is_persisted() && conv.session.phase == Phase::Draft {
+            if conv.normalized_cwd == project.path {
+                if conv.is_blank_draft() {
                     discarded_ids.push(conv.id);
                 } else {
                     conv.session.stop();
+                    conv.restore_failed_submission();
                     conv.project();
                 }
             }
         }
         self.sessions.retain(|c| !discarded_ids.contains(&c.id));
-        self.projects.remove(pos);
-        self.save_projects();
 
         if let Some(active) = self.active_session_id()
             && discarded_ids.contains(&active)
@@ -1264,9 +1268,11 @@ impl App {
             self.shell.overlays.dismiss(tx);
             return;
         };
-        let deleted_cwd = normalize_path(&self.sessions[pos].session.history.cwd);
+        let deleted_cwd = self.sessions[pos].normalized_cwd.clone();
         if let Some(store) = &self.store {
             if let Err(err) = self.sessions[pos].session.stop_and_delete(store) {
+                self.sessions[pos].restore_failed_submission();
+                self.sessions[pos].project();
                 self.dialog_error = Some(err);
                 return;
             }
@@ -1280,7 +1286,7 @@ impl App {
             let next = self
                 .sessions
                 .iter()
-                .filter(|c| normalize_path(&c.session.history.cwd) == deleted_cwd)
+                .filter(|c| c.normalized_cwd == deleted_cwd)
                 .max_by_key(|c| (c.session.history.updated_at, c.id))
                 .map(|c| c.id)
                 .or_else(|| self.most_recent_session_id());
@@ -1297,7 +1303,7 @@ impl App {
     fn set_draft_agent(&mut self, conv_id: usize, agent_name: String) {
         let cwd = match self.find_session_mut(conv_id) {
             Some(conv) => match conv.session.set_agent(agent_name.clone()) {
-                Ok(()) => conv.session.history.cwd.clone(),
+                Ok(()) => conv.normalized_cwd.clone(),
                 Err(e) => {
                     self.error = Some(e);
                     return;
@@ -1319,10 +1325,10 @@ impl App {
         if let Some(conv) = self.find_session_mut(conv_id) {
             conv.session.set_desired_defaults(defaults);
         }
+        self.error = None;
         if projects_changed {
             self.save_projects();
         }
-        self.error = None;
     }
 
     fn select_config_option(&mut self, conv_id: usize, config_id: String, value: String) {
@@ -1360,16 +1366,7 @@ impl App {
         self.error = None;
         if let Some(conv) = self.find_session_mut(conv_id) {
             conv.session.stop();
-            if let Some(failed) = conv.session.take_failed_submission() {
-                if conv.draft.text.trim().is_empty() && !failed.text.is_empty() {
-                    conv.draft = TextEdit::new(&failed.text);
-                }
-                if conv.attachments.is_empty()
-                    && let Some(prev) = conv.pending_attachments_backup.take()
-                {
-                    conv.attachments = prev;
-                }
-            }
+            conv.restore_failed_submission();
             conv.stderr_expanded = false;
             conv.project();
         }
@@ -1520,27 +1517,23 @@ impl App {
         for conversation in &mut self.sessions {
             let outcome = conversation.session.poll();
             if outcome.changed {
-                if conversation.session.phase == Phase::Running {
+                conversation.restore_failed_submission();
+                if matches!(conversation.session.phase, Phase::Running | Phase::Ready)
+                    && !conversation.session.is_switching_config()
+                {
                     conversation.pending_attachments_backup = None;
                 }
-                if let Some(failed) = conversation.session.take_failed_submission() {
-                    if conversation.draft.text.trim().is_empty() && !failed.text.is_empty() {
-                        conversation.draft = TextEdit::new(&failed.text);
+                if let Some(err) = outcome.prompt_error.or(outcome.config_error) {
+                    if active == Some(conversation.id) {
+                        self.error = Some(err);
+                    } else {
+                        conversation.last_error = Some(err);
+                        conversation.unread = true;
                     }
-                    if conversation.attachments.is_empty()
-                        && let Some(prev) = conversation.pending_attachments_backup.take()
-                    {
-                        conversation.attachments = prev;
-                    }
-                }
-                if let Some(err) = outcome.prompt_error.or(outcome.config_error)
-                    && active == Some(conversation.id)
-                {
-                    self.error = Some(err);
                 }
                 for (config_id, value) in outcome.confirmed_user_configs {
                     confirmed_defaults.push((
-                        conversation.session.history.cwd.clone(),
+                        conversation.normalized_cwd.clone(),
                         conversation.session.history.agent.clone(),
                         config_id,
                         value,
@@ -1661,30 +1654,7 @@ impl App {
                 return;
             };
             let wake = self.waker.clone();
-            let need_defaults = match self.find_session(conv_id) {
-                Some(conv) => conv.session.history.agent != agent.name,
-                None => return,
-            };
-            let mut defaults_to_apply = None;
-            let mut projects_changed = false;
-            if let Some(project) = self.project_for_cwd_mut(&cwd) {
-                if project.default_agent.as_deref() != Some(agent.name.as_str()) {
-                    project.default_agent = Some(agent.name.clone());
-                    projects_changed = true;
-                }
-                if need_defaults {
-                    defaults_to_apply = Some(
-                        project
-                            .agent_defaults
-                            .get(&agent.name)
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                }
-            }
-            if projects_changed {
-                self.save_projects();
-            }
+            self.set_draft_agent(conv_id, agent.name.clone());
             let Some(store) = self.store.as_ref() else {
                 self.error = Some("No writable config directory".into());
                 return;
@@ -1692,37 +1662,28 @@ impl App {
             let Some(conv) = self.sessions.iter_mut().find(|c| c.id == conv_id) else {
                 return;
             };
-            if conv.session.history.agent != agent.name {
-                let _ = conv.session.set_agent(agent.name.clone());
-            }
-            if let Some(defaults) = defaults_to_apply {
-                conv.session.set_desired_defaults(defaults);
-            }
             conv.pending_attachments_backup = if attachments.is_empty() {
                 None
             } else {
                 Some(attachments)
             };
-            match conv
+            let result = conv
                 .session
                 .start_with_submission(store, &agent, submission, move || {
                     if let Some(w) = &wake {
                         w()
                     }
-                }) {
+                });
+            if conv.session.history.cwd != conv.normalized_cwd {
+                conv.normalized_cwd = crate::storage::normalize_path(&conv.session.history.cwd);
+            }
+            match result {
                 Ok(()) => {
-                    if let Some(failed) = conv.session.take_failed_submission() {
-                        conv.draft = TextEdit::new(&failed.text);
-                        if let Some(prev) = conv.pending_attachments_backup.take() {
-                            conv.attachments = prev;
-                        }
-                    } else {
-                        conv.draft.clear();
-                        conv.attachments.clear();
-                    }
+                    conv.draft.clear();
+                    conv.attachments.clear();
+                    conv.restore_failed_submission();
                     conv.project();
                     conv.transcript.latest(tx);
-                    self.error = None;
                 }
                 Err(e) => {
                     conv.pending_attachments_backup = None;

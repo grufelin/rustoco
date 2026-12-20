@@ -416,24 +416,23 @@ impl Store {
     }
 
     pub fn projects(&self) -> io::Result<Vec<Project>> {
-        let projects: Vec<Project> = match fs::read(self.projects_path()) {
+        let mut projects: Vec<Project> = match fs::read(self.projects_path()) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        for (i, project) in projects.iter().enumerate() {
+        for project in &mut projects {
             project.validate()?;
+            project.path = normalize_path(&project.path);
+        }
+        for (i, project) in projects.iter().enumerate() {
             if projects[..i].iter().any(|p| p.id == project.id) {
                 return Err(io::Error::other(format!(
                     "Duplicate project id: {}",
                     project.id
                 )));
             }
-            let norm = normalize_path(&project.path);
-            if projects[..i]
-                .iter()
-                .any(|p| normalize_path(&p.path) == norm)
-            {
+            if projects[..i].iter().any(|p| p.path == project.path) {
                 return Err(io::Error::other(format!(
                     "Duplicate project path: {}",
                     project.path.display()
@@ -521,27 +520,19 @@ impl Store {
     ) -> io::Result<Vec<AgentEntry>> {
         agent.validate()?;
         let mut configured = self.configured_agents()?;
-        match original_name {
-            Some(old) if old != agent.name => {
-                if configured.iter().any(|a| a.name == agent.name) {
-                    return Err(io::Error::other(format!(
-                        "Duplicate agent name: {}",
-                        agent.name
-                    )));
-                }
-                if let Some(slot) = configured.iter_mut().find(|a| a.name == old) {
-                    *slot = agent;
-                } else {
-                    configured.push(agent);
-                }
-            }
-            _ => {
-                if let Some(slot) = configured.iter_mut().find(|a| a.name == agent.name) {
-                    *slot = agent;
-                } else {
-                    configured.push(agent);
-                }
-            }
+        if original_name != Some(&agent.name) && configured.iter().any(|a| a.name == agent.name) {
+            return Err(io::Error::other(format!(
+                "Duplicate agent name: {}",
+                agent.name
+            )));
+        }
+        if let Some(slot) = configured
+            .iter_mut()
+            .find(|a| Some(a.name.as_str()) == original_name)
+        {
+            *slot = agent;
+        } else {
+            configured.push(agent);
         }
         self.save_agents(&configured)?;
         self.agent_entries()
@@ -891,7 +882,7 @@ fn configured_agent_overrides_discovery_without_shell_parsing() {
         program: "/custom/path with spaces".into(),
         args: vec!["one argument".into()],
     };
-    store.save_agents(std::slice::from_ref(&agent)).unwrap();
+    store.upsert_agent(None, agent.clone()).unwrap();
     let agents = store.agents().unwrap();
     assert_eq!(agents[0], agent);
     assert_eq!(agents.iter().filter(|a| a.name == agent.name).count(), 1);
@@ -984,6 +975,16 @@ fn upsert_and_remove_agent_preserves_sources_and_refuses_to_clobber_malformed_fi
     );
     // Only explicitly configured entries are persisted into agents.json.
     assert_eq!(store.configured_agents().unwrap(), vec![custom.clone()]);
+
+    let mut edited = custom.clone();
+    edited.program = "/another/program".into();
+    let err = store.upsert_agent(None, edited.clone()).unwrap_err();
+    assert!(err.to_string().contains("Duplicate agent name"));
+    assert_eq!(store.configured_agents().unwrap(), vec![custom.clone()]);
+    store
+        .upsert_agent(Some(&custom.name), edited.clone())
+        .unwrap();
+    assert_eq!(store.configured_agents().unwrap(), vec![edited]);
 
     // Renaming replaces the entry in place.
     let renamed = Agent {

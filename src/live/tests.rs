@@ -133,10 +133,35 @@ fn project_add_collapse_persistence_and_remove_preserves_disk_files() {
     assert_eq!(reloaded.len(), 1);
     assert!(!reloaded[0].expanded);
 
+    rt.update(|app, _| {
+        app.find_session_mut(active).unwrap().draft = TextEdit::new("keep me");
+        let named = app.create_draft_in_project("proj-1").unwrap();
+        app.find_session_mut(named)
+            .unwrap()
+            .session
+            .rename("Named")
+            .unwrap();
+        app.create_draft_in_project("proj-1").unwrap();
+        // /proc/self has no projects.json and refuses creation of temporary files.
+        app.store = Some(Store("/proc/self".into()));
+    });
     // Remove project via project menu + confirmation dialog.
     click(&mut rt, "project-menu-proj-1");
     click(&mut rt, "menu-project-remove");
     click(&mut rt, "confirm-remove-project");
+    assert!(rt.find("dialog-error").is_some());
+    assert_eq!(rt.state.projects.len(), 1);
+    assert_eq!(rt.state.sessions.len(), 3);
+    rt.update(|app, _| app.store = Some(Store(dir.path().into())));
+    click(&mut rt, "confirm-remove-project");
+    assert_eq!(rt.state.orphan_sessions().len(), 2);
+    assert_eq!(rt.state.find_session(active).unwrap().draft.text, "keep me");
+    assert!(
+        rt.state
+            .orphan_sessions()
+            .iter()
+            .any(|c| c.session.history.title == "Named")
+    );
     assert!(rt.state.projects.is_empty());
     assert!(store.projects().unwrap().is_empty());
     // User files on disk must never be touched.
@@ -279,6 +304,26 @@ fn draft_reuses_blank_switches_agent_renames_and_deletes_session() {
     // Clicking '+' while an untouched blank draft exists reuses it.
     click(&mut rt, "project-new-proj-1");
     assert_eq!(rt.state.sessions.len(), 1);
+
+    click(&mut rt, "draft");
+    type_text(&mut rt, "selected");
+    rt.update(|app, _| app.sessions[0].draft.set_selection(0, 8));
+    let focused =
+        |rt: &rune::Runtime<App>| rt.elements().into_iter().find(|e| e.focused).unwrap().path;
+    let before = focused(&rt);
+    for key in [
+        "project-menu-proj-1",
+        "session-menu-0",
+        "composer-agent",
+        "composer-attach",
+    ] {
+        click(&mut rt, key);
+        rt.key(KeyEvent::from(Key::Escape));
+        advance(&mut rt, 0.1);
+        let draft = &rt.state.sessions[0].draft;
+        assert_eq!((draft.anchor, draft.focus), (0, 8), "{key}");
+        assert_eq!(focused(&rt), before, "{key}");
+    }
 
     // Switch agent before the first turn.
     click(&mut rt, "draft-agent-0");
@@ -663,7 +708,7 @@ fn reasoning_plan_grouping_and_failed_tool_projection() {
     assert_eq!(closed_group.title, "Ran 1 command");
     assert_eq!(closed_group.status, Status::Completed);
 
-    // Plan row is standalone at depth 0, expands to Body::Tasks, and stays open on update/clear.
+    // Plan row is standalone at depth 0, expands to Body::Tasks, and disappears when cleared.
     let plan_row = c
         .rows
         .iter()
@@ -684,23 +729,15 @@ fn reasoning_plan_grouping_and_failed_tool_projection() {
             .any(|r| matches!(&r.body, Body::Tasks(steps) if steps.len() == 2))
     );
 
-    // Replace plan with empty list -> stays open and renders empty Body::Tasks.
     c.session.apply(acp::Event::Plan(vec![]), &mut out);
     c.project();
-    let plan_row = c.rows.iter().find(|r| r.id == plan_id).unwrap();
-    let Body::Disclosure(pd) = &plan_row.body else {
-        unreachable!()
-    };
-    assert_eq!(pd.title, "Tasks 0/0");
-    assert!(pd.expanded);
     assert!(
-        c.rows
+        !c.rows
             .iter()
-            .any(|r| matches!(&r.body, Body::Tasks(steps) if steps.is_empty()))
+            .any(|r| r.id == plan_id || matches!(r.body, Body::Tasks(_)))
     );
 
-    // 4. Subsequent group with a failed tool (nonzero exit_code overrides completed) auto-expands
-    // so failed tools stay clearly visible, while final assistant answer stays at depth 0.
+    // Work on both sides of a cleared plan stays in one group.
     c.session.history.messages.push(Message::Tool {
         id: "e1".into(),
         title: "Edit a.rs".into(),
@@ -746,8 +783,8 @@ fn reasoning_plan_grouping_and_failed_tool_projection() {
     let failed_group = c
         .rows
         .iter()
-        .find(|r| matches!(&r.body, Body::Disclosure(d) if d.title == "Ran 1 command and edited 1 file"))
-        .expect("second group");
+        .find(|r| matches!(&r.body, Body::Disclosure(d) if d.title == "Ran 2 commands and edited 1 file"))
+        .expect("work across the cleared plan");
     let Body::Disclosure(fg) = &failed_group.body else {
         unreachable!()
     };
@@ -1539,6 +1576,10 @@ fn composer_agent_model_and_mode_pickers_persist_and_recall_project_defaults() {
     assert!(rt.find("composer-config-mode").is_some());
     assert!(rt.find("composer-config-thought_level").is_some());
 
+    // A sibling draft predates the change and must pick it up at first submit.
+    rt.update(|app, _| {
+        app.create_draft_in_project("proj-1").unwrap();
+    });
     // Open grouped Model popover -> verifies group headers and selects "Claude Opus" (index 1).
     click(&mut rt, "composer-config-model");
     assert!(
@@ -1601,6 +1642,26 @@ fn composer_agent_model_and_mode_pickers_persist_and_recall_project_defaults() {
         Some("Code")
     );
 
+    // A second rejection arrives after switching to the sibling draft.
+    rt.update(|app, tx| {
+        app.select_config_option(0, "mode".into(), "bad-mode".into());
+        app.select(1, tx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rt.state.sessions[0].unread {
+        advance(&mut rt, 0.05);
+        assert!(Instant::now() < deadline);
+    }
+    assert!(rt.state.error.is_none());
+    assert_eq!(rt.state.sessions[0].sidebar_status(), "Error");
+    click(&mut rt, "session-0");
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Restricted mode unavailable"))
+    );
+
     // Disconnect -> interactive pickers disappear, read-only saved config chips remain visible.
     click(&mut rt, "disconnect");
     assert_eq!(rt.state.sessions[0].session.phase, Phase::Saved);
@@ -1614,11 +1675,11 @@ fn composer_agent_model_and_mode_pickers_persist_and_recall_project_defaults() {
                 .is_some_and(|t| t.contains("ConfigAgent") && t.contains("Claude Opus"))
     }));
 
-    // Open a NEW draft in the same project -> recalls default_agent ("ConfigAgent") AND applies
+    // Reuse the draft in the same project -> recalls default_agent ("ConfigAgent") AND applies
     // saved default model ("claude-opus") on Ready before sending its first prompt!
     click(&mut rt, "project-new-proj-1");
     let second_id = rt.state.active_session_id().unwrap();
-    assert_ne!(second_id, 0);
+    assert_eq!(second_id, 1);
     assert_eq!(
         rt.state
             .find_session(second_id)
@@ -1927,6 +1988,9 @@ fn composer_at_mentions_shift_enter_and_structured_acp_send() {
     fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
     fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(repo.join("src/view.rs"), "// view file\n").unwrap();
+    fs::create_dir(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/Release"), "wrong file").unwrap();
+    fs::write(repo.join("docs/Release Notes.md"), "correct file").unwrap();
     fs::write(repo.join("ignored.log"), "do not index\n").unwrap();
 
     let capture = dir.path().join("captured-prompt.json");
@@ -1995,6 +2059,14 @@ fn composer_at_mentions_shift_enter_and_structured_acp_send() {
         Phase::Draft
     );
 
+    type_text(&mut rt, "@Notes");
+    rt.key(KeyEvent::from(Key::Tab));
+    advance(&mut rt, 0.05);
+    assert_eq!(
+        rt.state.find_session(active).unwrap().draft.text,
+        "Check @src/view.rs @\"docs/Release Notes.md\" "
+    );
+
     // Shift+Enter inserts a newline without submitting.
     rt.key(KeyEvent {
         key: Key::Enter,
@@ -2007,7 +2079,7 @@ fn composer_at_mentions_shift_enter_and_structured_acp_send() {
     type_text(&mut rt, "please");
     assert_eq!(
         rt.state.find_session(active).unwrap().draft.text,
-        "Check @src/view.rs \nplease"
+        "Check @src/view.rs @\"docs/Release Notes.md\" \nplease"
     );
     assert_eq!(
         rt.state.find_session(active).unwrap().session.phase,
@@ -2026,9 +2098,13 @@ fn composer_at_mentions_shift_enter_and_structured_acp_send() {
     let wire: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
     let blocks = wire["params"]["prompt"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[2]["resource"]["text"], "correct file");
     assert_eq!(blocks[0]["type"], "text");
-    assert_eq!(blocks[0]["text"], "Check @src/view.rs \nplease");
+    assert_eq!(
+        blocks[0]["text"],
+        "Check @src/view.rs @\"docs/Release Notes.md\" \nplease"
+    );
     assert_eq!(blocks[1]["type"], "resource");
     assert_eq!(blocks[1]["resource"]["text"], "// view file\n");
 
@@ -2119,6 +2195,30 @@ fn composer_slash_commands_and_skills_popover_navigation_and_escape() {
             .any(|e| e.label.as_deref() == Some("/lint"))
     );
 
+    rt.update(|app, _| {
+        let commands = (0..24)
+            .map(|i| acp::AvailableCommand {
+                name: format!("cmd{i:02}"),
+                description: "Command".into(),
+                input_hint: None,
+            })
+            .collect();
+        app.find_session_mut(active).unwrap().session.apply(
+            acp::Event::AvailableCommands(commands),
+            &mut PollOutcome::default(),
+        );
+    });
+    advance(&mut rt, 0.1);
+    for (key, index) in [(Key::Up, 23), (Key::Down, 0)] {
+        rt.key(KeyEvent::from(key));
+        advance(&mut rt, 0.4);
+        let ([_, y, _, h], _) = rt.presented("popup-body").unwrap();
+        let ([_, top, _, height], _) = rt.presented(&format!("suggest-item-{index}")).unwrap();
+        assert!(
+            top >= y - 1. && top + height <= y + h + 1.,
+            "item {index}: {top}+{height}, viewport {y}+{h}"
+        );
+    }
     // Down arrow moves selection, Escape dismisses without losing draft text.
     rt.key(KeyEvent::from(Key::Down));
     advance(&mut rt, 0.05);
@@ -2128,22 +2228,19 @@ fn composer_slash_commands_and_skills_popover_navigation_and_escape() {
     assert!(rt.find("composer-suggest-list").is_none());
     assert_eq!(rt.state.find_session(active).unwrap().draft.text, "/");
 
-    // Typing a fresh `/` query and pressing Tab inserts `/review ` cleanly.
+    // A fresh query can complete a local command.
     rt.update(|app, _| {
         app.find_session_mut(active).unwrap().draft.clear();
         app.suggest_dismissed = None;
     });
     advance(&mut rt, 0.05);
     click(&mut rt, "draft");
-    type_text(&mut rt, "/re");
+    type_text(&mut rt, "/lin");
     assert!(rt.find("suggest-item-0").is_some());
     rt.key(KeyEvent::from(Key::Tab));
     advance(&mut rt, 0.05);
     assert!(rt.find("composer-suggest-list").is_none());
-    assert_eq!(
-        rt.state.find_session(active).unwrap().draft.text,
-        "/review "
-    );
+    assert_eq!(rt.state.find_session(active).unwrap().draft.text, "/lint ");
 }
 
 #[test]
@@ -2195,10 +2292,25 @@ fn composer_unsupported_image_error_preserves_draft_and_attachment() {
     advance(&mut rt, 0.05);
     click(&mut rt, "draft");
     type_text(&mut rt, "Describe this screenshot");
-    click(&mut rt, "send");
+    let file = dir.path().join("explicit-outside.txt");
+    let extra = dir.path().join("extra.txt");
+    fs::write(&file, "hello").unwrap();
+    fs::write(&extra, "extra").unwrap();
+    rt.update(|app, tx| {
+        app.attach_file_path(active, file.clone()).unwrap();
+        app.submit(tx);
+        assert_eq!(
+            app.find_session(active).unwrap().session.phase,
+            Phase::Connecting
+        );
+        app.find_session_mut(active).unwrap().draft = TextEdit::new("later text");
+        app.attach_file_path(active, file.clone()).unwrap();
+        app.attach_file_path(active, extra.clone()).unwrap();
+        app.show(Page::Settings);
+    });
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while rt.find("error").is_none() {
+    while !rt.state.find_session(active).unwrap().unread {
         advance(&mut rt, 0.05);
         assert!(
             Instant::now() < deadline,
@@ -2209,11 +2321,15 @@ fn composer_unsupported_image_error_preserves_draft_and_attachment() {
         rt.state.find_session(active).unwrap().session.phase,
         Phase::Ready
     );
+    assert!(rt.state.error.is_none());
+    rt.update(|app, tx| app.select(active, tx));
+    advance(&mut rt, 0.05);
+    assert!(rt.find("error").is_some());
     assert_eq!(
         rt.state.find_session(active).unwrap().draft.text,
-        "Describe this screenshot"
+        "Describe this screenshot\n\nlater text"
     );
-    assert_eq!(rt.state.find_session(active).unwrap().attachments.len(), 1);
+    assert_eq!(rt.state.find_session(active).unwrap().attachments.len(), 3);
     assert!(rt.find("attachment-chip-0").is_some());
 }
 
@@ -2585,4 +2701,136 @@ fn live_settings_test_connection_reports_success_and_stderr_failure() {
             "timed out waiting for form probe"
         );
     }
+}
+
+#[test]
+fn failed_appearance_save_is_included_in_next_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = boot(Store(dir.path().into()));
+    let path = dir.path().join("appearance.json");
+    fs::create_dir(&path).unwrap();
+    rt.update(|app, tx| app.set_theme(ThemePreference::Dark, tx));
+    assert!(rt.state.appearance.error().is_some());
+    fs::remove_dir(&path).unwrap();
+    rt.update(|app, _| app.set_text_size(20));
+    let settings = AppearancePreference::from_config_dir(dir.path()).saved();
+    assert_eq!(settings.theme, ThemePreference::Dark);
+    assert_eq!(settings.text_size, 20);
+}
+
+#[test]
+fn saved_tools_and_cached_project_paths_survive_missing_symlink() {
+    use runestone::transcript::{Body, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(root, &alias).unwrap();
+    let store = Store(root.into());
+    store
+        .save_projects(&[Project {
+            id: "proj".into(),
+            name: "Repo".into(),
+            path: alias.clone(),
+            expanded: true,
+            default_agent: None,
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .create(&History {
+            agent: "Test".into(),
+            cwd: root.into(),
+            title: "saved".into(),
+            remote: None,
+            messages: vec![
+                tool_msg("1", "one", None, "running"),
+                tool_msg("2", "two", None, "pending"),
+            ],
+            auto_title: false,
+            updated_at: 1,
+            config: vec![],
+        })
+        .unwrap();
+    let mut app = App::load(Ok(store), RenderPreference::default());
+    fs::remove_file(alias).unwrap();
+    assert_eq!(app.sessions_for_project(&app.projects[0]).len(), 1);
+    assert!(app.orphan_sessions().is_empty());
+    let c = &mut app.sessions[0];
+    c.toggle(c.rows[0].id, true);
+    assert_eq!(c.rows.len(), 3);
+    assert!(
+        c.rows
+            .iter()
+            .all(|r| matches!(&r.body, Body::Disclosure(d) if d.status == Status::Cancelled))
+    );
+}
+
+#[test]
+fn first_submit_and_agent_change_keep_project_save_errors_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj".into(),
+            name: "Repo".into(),
+            path: dir.path().into(),
+            expanded: true,
+            default_agent: None,
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "Test".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "read _; read _".into()],
+        }])
+        .unwrap();
+    let mut rt = boot(store);
+    fs::remove_file(dir.path().join("projects.json")).unwrap();
+    fs::create_dir(dir.path().join("projects.json")).unwrap();
+    rt.update(|app, tx| {
+        app.set_draft_agent(0, "Test".into());
+        assert!(app.error.as_deref().unwrap().contains("projects.json"));
+        app.projects[0].default_agent = None;
+        app.sessions[0].draft = TextEdit::new("start");
+        app.submit(tx);
+        assert!(app.error.as_deref().unwrap().contains("projects.json"));
+    });
+}
+
+#[test]
+fn approval_preview_quotes_arguments_and_keeps_mixed_json_intact() {
+    let preview = |raw: &str| {
+        transcript::format_permission_preview(&Permission {
+            id: 1.into(),
+            tool_call_id: "tool".into(),
+            title: "Command".into(),
+            kind: Some("execute".into()),
+            locations: vec![],
+            content: vec![],
+            raw_input: Some(raw.into()),
+            options: vec![],
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        preview(r#"{"command":["echo","a b","","$HOME","don't"]}"#),
+        "COMMAND\necho 'a b' '' '$HOME' 'don'\\''t'"
+    );
+    assert_eq!(preview(r#"{"cmd":["echo","a","b"]}"#), "COMMAND\necho a b");
+    let mixed = r#"{"command":["echo",42]}"#;
+    assert_eq!(preview(mixed), format!("COMMAND\n{mixed}"));
+}
+
+#[test]
+fn image_attachment_rejects_special_files() {
+    let image = ComposerAttachment::File {
+        path: "/dev/null".into(),
+        name: "special.png".into(),
+        is_image: true,
+        mime_type: None,
+        bytes: None,
+    };
+    assert!(image.to_prompt_part().unwrap_err().contains("regular file"));
 }

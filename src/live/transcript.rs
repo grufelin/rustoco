@@ -37,6 +37,7 @@ pub(super) enum SessionStatus {
     Connecting,
     Ready,
     Unread,
+    Error,
     Disconnected,
     Draft,
     Saved,
@@ -123,6 +124,9 @@ impl ComposerAttachment {
             } => {
                 let meta = fs::metadata(path)
                     .map_err(|e| format!("Cannot read image attachment {name}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("Image attachment {name} is not a regular file."));
+                }
                 if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
                     return Err(format!(
                         "Image attachment {name} ({}) exceeds the {} limit.",
@@ -214,6 +218,8 @@ impl ComposerAttachment {
 pub(super) struct Conversation {
     pub id: usize,
     pub session: Session,
+    pub normalized_cwd: PathBuf,
+    pub last_error: Option<String>,
     pub draft: TextEdit,
     pub attachments: Vec<ComposerAttachment>,
     pub pending_attachments_backup: Option<Vec<ComposerAttachment>>,
@@ -232,6 +238,8 @@ impl Conversation {
     pub fn new(id: usize, session: Session) -> Self {
         let mut result = Self {
             id,
+            normalized_cwd: crate::storage::normalize_path(&session.history.cwd),
+            last_error: None,
             session,
             draft: TextEdit::default(),
             attachments: Vec::new(),
@@ -248,6 +256,39 @@ impl Conversation {
         };
         result.project();
         result
+    }
+
+    pub fn is_blank_draft(&self) -> bool {
+        self.session.phase == Phase::Draft
+            && !self.session.is_persisted()
+            && self.session.history.auto_title
+            && self.draft.text.trim().is_empty()
+            && self.attachments.is_empty()
+    }
+
+    pub fn restore_failed_submission(&mut self) {
+        let Some(failed) = self.session.take_failed_submission() else {
+            return;
+        };
+        if !failed.text.is_empty() {
+            let mut text = failed.text;
+            if !self.draft.text.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&self.draft.text);
+            }
+            self.draft = TextEdit::new(&text);
+        }
+        if let Some(mut previous) = self.pending_attachments_backup.take() {
+            self.attachments.retain(|a| {
+                a.canonical_path().is_none_or(|path| {
+                    !previous
+                        .iter()
+                        .any(|old| old.canonical_path() == Some(path))
+                })
+            });
+            previous.append(&mut self.attachments);
+            self.attachments = previous;
+        }
     }
 
     pub fn status(&self) -> &'static str {
@@ -273,6 +314,7 @@ impl Conversation {
                 _ => "Running",
             },
             SessionStatus::Connecting => "Connecting…",
+            SessionStatus::Error => "Error",
             SessionStatus::Unread => "Completed",
             SessionStatus::Ready => "Ready",
             SessionStatus::Disconnected => "Disconnected",
@@ -290,20 +332,10 @@ impl Conversation {
             Phase::Connecting => SessionStatus::Connecting,
             Phase::Running | Phase::Stopping => SessionStatus::Running,
             Phase::Disconnected { .. } => SessionStatus::Disconnected,
-            Phase::Ready => {
-                if self.unread {
-                    SessionStatus::Unread
-                } else {
-                    SessionStatus::Ready
-                }
-            }
-            Phase::Saved => {
-                if self.unread {
-                    SessionStatus::Unread
-                } else {
-                    SessionStatus::Saved
-                }
-            }
+            Phase::Ready | Phase::Saved if self.last_error.is_some() => SessionStatus::Error,
+            Phase::Ready | Phase::Saved if self.unread => SessionStatus::Unread,
+            Phase::Ready => SessionStatus::Ready,
+            Phase::Saved => SessionStatus::Saved,
         }
     }
 
@@ -403,6 +435,16 @@ impl Conversation {
         self.sync_aux_logs();
         let is_running = matches!(self.session.phase, Phase::Running | Phase::Stopping);
         let len = self.session.history.messages.len();
+        let turn_start = if is_running {
+            self.session
+                .history
+                .messages
+                .iter()
+                .rposition(|m| matches!(m, Message::User(_)))
+                .unwrap_or(0)
+        } else {
+            len
+        };
         self.rows.clear();
 
         let mut i = 0;
@@ -413,17 +455,17 @@ impl Conversation {
             );
             if is_work {
                 let start = i;
-                while i < len
-                    && matches!(
-                        self.session.history.messages[i],
-                        Message::Tool { .. } | Message::Thought(_)
-                    )
-                {
+                while i < len {
+                    match &self.session.history.messages[i] {
+                        Message::Tool { .. } | Message::Thought(_) => {}
+                        Message::Plan { entries } if entries.is_empty() => {}
+                        _ => break,
+                    }
                     i += 1;
                 }
                 let end = i;
                 let closed = end < len || !is_running;
-                self.project_work_stretch(start, end, closed, is_running);
+                self.project_work_stretch(start, end, closed, start >= turn_start);
                 continue;
             }
 
@@ -458,6 +500,7 @@ impl Conversation {
                 Message::Assistant(text) => {
                     self.rows.push(Row::new(id, Body::Assistant(text.clone())));
                 }
+                Message::Plan { entries } if entries.is_empty() => {}
                 Message::Plan { entries } => {
                     let expanded = self.is_open(id);
                     let title = tasks_title(entries);
@@ -547,11 +590,14 @@ impl Conversation {
     }
 
     fn project_work_stretch(&mut self, start: usize, end: usize, closed: bool, is_running: bool) {
-        let count = end - start;
-        let grouped = count > 1;
+        let grouped = (start + 1..end)
+            .any(|idx| !matches!(self.session.history.messages[idx], Message::Plan { .. }));
         if grouped {
             let group_id = row_id(start, ROW_GROUP);
-            let any_child_opened = (start..end).any(|idx| self.is_open(row_id(idx, ROW_ITEM)));
+            let any_child_opened = (start..end).any(|idx| {
+                !matches!(self.session.history.messages[idx], Message::Plan { .. })
+                    && self.is_open(row_id(idx, ROW_ITEM))
+            });
             let any_tool_failed =
                 (start..end).any(|idx| is_failed_message(&self.session.history.messages[idx]));
             let expanded = self
@@ -578,7 +624,9 @@ impl Conversation {
 
         let depth = u8::from(grouped);
         for idx in start..end {
-            self.push_work_item(idx, depth, is_running);
+            if !matches!(self.session.history.messages[idx], Message::Plan { .. }) {
+                self.push_work_item(idx, depth, is_running);
+            }
         }
     }
 
@@ -631,7 +679,7 @@ impl Conversation {
                 exit_code,
                 ..
             } => {
-                let status = tool_status(status, *exit_code);
+                let status = display_tool_status(status, *exit_code, is_running);
                 let icon = icons::for_tool_kind(kind.as_deref());
                 let display_title =
                     tool_row_title(title, kind.as_deref(), locations, raw_input.as_deref());
@@ -680,7 +728,7 @@ impl Conversation {
             let status = match &self.session.history.messages[idx] {
                 Message::Tool {
                     status, exit_code, ..
-                } => tool_status(status, *exit_code),
+                } => display_tool_status(status, *exit_code, is_running),
                 Message::Thought(_) => {
                     if is_running && idx + 1 == total {
                         Status::Running
@@ -721,7 +769,11 @@ impl Conversation {
             let current_idx = (start..end)
                 .filter(|&idx| is_active_idx(idx))
                 .max_by_key(|&idx| (self.session.message_seq(idx), idx))
-                .or_else(|| (start..end).max_by_key(|&idx| (self.session.message_seq(idx), idx)))
+                .or_else(|| {
+                    (start..end)
+                        .filter(|&idx| !matches!(messages[idx], Message::Plan { .. }))
+                        .max_by_key(|&idx| (self.session.message_seq(idx), idx))
+                })
                 .unwrap_or(end - 1);
             return live_member_summary(&messages[current_idx], is_active_idx(current_idx));
         }
@@ -968,6 +1020,13 @@ fn parse_status(raw: &str) -> Status {
         "paused" => Status::Paused,
         "cancelled" | "canceled" | "interrupted" => Status::Cancelled,
         _ => Status::Unknown,
+    }
+}
+
+fn display_tool_status(status: &str, exit_code: Option<i64>, is_running: bool) -> Status {
+    match tool_status(status, exit_code) {
+        Status::Running | Status::Pending if !is_running => Status::Cancelled,
+        status => status,
     }
 }
 
@@ -1496,13 +1555,21 @@ fn format_duration_ms(ms: u64) -> Option<String> {
 fn command_from_value(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
-        Value::Array(items) => {
-            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(" "))
+        Value::Array(items) if !items.is_empty() => {
+            let mut parts = Vec::new();
+            for item in items {
+                let arg = item.as_str()?;
+                if !arg.is_empty()
+                    && arg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+                {
+                    parts.push(arg.to_owned());
+                } else {
+                    parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
+                }
             }
+            Some(parts.join(" "))
         }
         _ => None,
     }

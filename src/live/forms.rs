@@ -5,7 +5,7 @@ use crate::{
     rendering::RenderMode,
     storage::AgentSource,
 };
-use rune::{ColorScheme, El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, row, text};
 use rune_kit_core::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, KitEnv, Switch,
     TextInput, scroll_bar,
@@ -16,7 +16,7 @@ use std::{collections::HashMap, time::Duration};
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_STDERR_LINES: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProbeTarget {
     Agent(String),
     Form,
@@ -29,6 +29,12 @@ enum ProbeStatus {
     Failed(ProbeError),
 }
 
+struct TestedCommand {
+    program: String,
+    args: Vec<String>,
+    status: ProbeStatus,
+}
+
 pub(super) struct Form {
     name: TextEdit,
     program: TextEdit,
@@ -39,8 +45,7 @@ pub(super) struct Form {
     overriding: Option<String>,
     form_error: Option<String>,
     active_probe: Option<(ProbeTarget, AgentProbe)>,
-    probe_results: HashMap<String, ProbeStatus>,
-    form_probe: Option<ProbeStatus>,
+    probe_results: HashMap<ProbeTarget, TestedCommand>,
 }
 
 impl Form {
@@ -54,7 +59,6 @@ impl Form {
             form_error: None,
             active_probe: None,
             probe_results: HashMap::new(),
-            form_probe: None,
         }
     }
 
@@ -73,7 +77,7 @@ impl Form {
         self.editing = None;
         self.overriding = None;
         self.form_error = None;
-        self.form_probe = None;
+        self.invalidate(&ProbeTarget::Form);
     }
 
     #[cfg(test)]
@@ -83,22 +87,34 @@ impl Form {
         self.args = TextEdit::new(args);
     }
 
-    fn cancel_running_probe(&mut self) {
-        if let Some((target, probe)) = self.active_probe.take() {
-            drop(probe);
-            match target {
-                ProbeTarget::Agent(name) => {
-                    if matches!(self.probe_results.get(&name), Some(ProbeStatus::Running)) {
-                        self.probe_results.remove(&name);
-                    }
-                }
-                ProbeTarget::Form => {
-                    if matches!(self.form_probe, Some(ProbeStatus::Running)) {
-                        self.form_probe = None;
-                    }
-                }
-            }
+    fn invalidate(&mut self, target: &ProbeTarget) {
+        if self
+            .active_probe
+            .as_ref()
+            .is_some_and(|(active, _)| active == target)
+        {
+            self.active_probe = None;
         }
+        self.probe_results.remove(target);
+    }
+
+    fn probe_status(
+        &self,
+        target: &ProbeTarget,
+        program: &str,
+        args: &[String],
+    ) -> Option<&ProbeStatus> {
+        let tested = self.probe_results.get(target)?;
+        (tested.program == program && tested.args == args).then_some(&tested.status)
+    }
+
+    fn form_status(&self) -> Option<&ProbeStatus> {
+        self.probe_results.get(&ProbeTarget::Form)?;
+        self.probe_status(
+            &ProbeTarget::Form,
+            self.program.text.trim(),
+            &parse_args_input(&self.args.text).ok()?,
+        )
     }
 }
 
@@ -157,29 +173,24 @@ impl App {
             Ok(info) => ProbeStatus::Connected(info),
             Err(err) => ProbeStatus::Failed(err),
         };
-        match target {
-            ProbeTarget::Agent(name) => {
-                self.form.probe_results.insert(name, status);
-            }
-            ProbeTarget::Form => {
-                self.form.form_probe = Some(status);
-            }
+        if let Some(tested) = self.form.probe_results.get_mut(&target) {
+            tested.status = status;
         }
         true
     }
 
     fn start_probe(&mut self, target: ProbeTarget, program: String, args: Vec<String>) {
-        self.form.cancel_running_probe();
-        match &target {
-            ProbeTarget::Agent(name) => {
-                self.form
-                    .probe_results
-                    .insert(name.clone(), ProbeStatus::Running);
-            }
-            ProbeTarget::Form => {
-                self.form.form_probe = Some(ProbeStatus::Running);
-            }
+        if let Some((previous, _)) = self.form.active_probe.take() {
+            self.form.probe_results.remove(&previous);
         }
+        self.form.probe_results.insert(
+            target.clone(),
+            TestedCommand {
+                program: program.clone(),
+                args: args.clone(),
+                status: ProbeStatus::Running,
+            },
+        );
         let wake = self.waker.clone();
         let probe = AgentProbe::start(program, args, AGENT_PROBE_TIMEOUT, move || {
             if let Some(w) = &wake {
@@ -227,7 +238,9 @@ impl App {
         self.form.overriding =
             (entry.source == AgentSource::Discovered).then_some(self.form.name.text.clone());
         self.form.form_error = None;
-        self.form.form_probe = None;
+        self.form.invalidate(&ProbeTarget::Form);
+        self.form
+            .invalidate(&ProbeTarget::Agent(self.form.name.text.clone()));
     }
 
     fn save_agent(&mut self) -> Result<(), String> {
@@ -249,26 +262,33 @@ impl App {
         self.set_agent_entries(entries);
         self.agents_load_failed = false;
         self.agents_error = None;
-        self.form.probe_results.remove(&saved_name);
-        if let Some(old) = previous_name
-            && old != saved_name
-        {
-            self.form.probe_results.remove(&old);
-            for conv in &mut self.sessions {
-                if conv.session.phase == Phase::Draft && conv.session.history.agent == old {
-                    conv.session.history.agent = saved_name.clone();
-                }
-            }
+        self.form
+            .invalidate(&ProbeTarget::Agent(saved_name.clone()));
+        if let Some(old) = &previous_name {
+            self.form.invalidate(&ProbeTarget::Agent(old.clone()));
         }
-        // Fill in empty agent selection on any existing draft sessions.
-        for conv in &mut self.sessions {
-            if conv.session.phase == Phase::Draft && conv.session.history.agent.is_empty() {
-                conv.session.history.agent = saved_name.clone();
+        for i in 0..self.sessions.len() {
+            let session = &self.sessions[i].session;
+            if session.phase == Phase::Draft
+                && (session.history.agent.is_empty()
+                    || previous_name.as_ref() == Some(&session.history.agent))
+            {
+                self.reassign_draft(i, saved_name.clone());
             }
         }
         self.form.clear();
         self.shell.overlays.toast = Some(format!("Saved agent {saved_name}"));
         Ok(())
+    }
+
+    fn reassign_draft(&mut self, index: usize, name: String) {
+        let defaults = self
+            .project_for_cwd(&self.sessions[index].normalized_cwd)
+            .map(|project| self.agent_defaults_for(project, &name))
+            .unwrap_or_default();
+        let session = &mut self.sessions[index].session;
+        session.history.agent = name;
+        session.set_desired_defaults(defaults);
     }
 
     fn remove_agent(&mut self, index: usize) -> Result<(), String> {
@@ -289,7 +309,7 @@ impl App {
         self.set_agent_entries(entries);
         self.agents_load_failed = false;
         self.agents_error = None;
-        self.form.probe_results.remove(&name);
+        self.form.invalidate(&ProbeTarget::Agent(name.clone()));
         if self.form.editing.as_deref() == Some(name.as_str()) {
             self.form.clear();
         }
@@ -303,13 +323,13 @@ impl App {
                 if self.sessions[i].session.phase == Phase::Draft
                     && self.sessions[i].session.history.agent == name
                 {
-                    let cwd = self.sessions[i].session.history.cwd.clone();
+                    let cwd = self.sessions[i].normalized_cwd.clone();
                     let next_agent = self
                         .project_for_cwd(&cwd)
                         .map(|project| self.default_agent_for(project))
                         .filter(|candidate| !candidate.is_empty())
                         .unwrap_or_else(|| fallback_default.clone());
-                    self.sessions[i].session.history.agent = next_agent;
+                    self.reassign_draft(i, next_agent);
                 }
             }
         }
@@ -373,11 +393,8 @@ impl App {
             );
 
         // Section 1: Appearance
-        let active_scheme = match self.shell.appearance.scheme() {
-            ColorScheme::System => ThemePreference::System,
-            ColorScheme::Light => ThemePreference::Light,
-            ColorScheme::Dark => ThemePreference::Dark,
-        };
+        let appearance = self.live_appearance();
+        let active_scheme = appearance.theme;
         let mut theme_buttons = row().gap(6.).flex_wrap();
         for pref in ThemePreference::ALL {
             theme_buttons = theme_buttons.child(
@@ -407,12 +424,7 @@ impl App {
             )
             .child(theme_buttons);
 
-        let text_size = self
-            .shell
-            .appearance
-            .base_size()
-            .map(|size| size.round() as u16)
-            .unwrap_or(DEFAULT_TEXT_SIZE);
+        let text_size = appearance.text_size;
         let mut size_controls = row()
             .center_y()
             .gap(6.)
@@ -625,7 +637,11 @@ impl App {
                             .key(format!("agent-div-{index}")),
                     );
                 }
-                let probe_status = self.form.probe_results.get(&entry.agent.name);
+                let probe_status = self.form.probe_status(
+                    &ProbeTarget::Agent(entry.agent.name.clone()),
+                    &entry.agent.program,
+                    &entry.agent.args,
+                );
                 let is_testing = matches!(probe_status, Some(ProbeStatus::Running));
                 let badge = match entry.source {
                     AgentSource::Configured => Badge::new("Custom")
@@ -746,7 +762,8 @@ impl App {
                             .key(key),
                     )
             };
-        let form_testing = matches!(self.form.form_probe, Some(ProbeStatus::Running));
+        let form_status = self.form.form_status();
+        let form_testing = matches!(form_status, Some(ProbeStatus::Running));
         let mut form_actions = row()
             .key("agent-form-actions")
             .gap(8.)
@@ -816,7 +833,7 @@ impl App {
             );
         }
         agents_card = agents_card.child(form_actions);
-        if let Some(status) = &self.form.form_probe {
+        if let Some(status) = form_status {
             agents_card = agents_card.child(render_probe_status(
                 status,
                 "form-probe-status",
@@ -908,5 +925,113 @@ fn render_probe_status(status: &ProbeStatus, key: &str, card_kit: &Kit, recessed
             }
             block
         }
+    }
+}
+
+#[test]
+fn probes_follow_the_tested_command_and_cancel_on_edit_save_clear_and_remove() {
+    use crate::{rendering::RenderPreference, storage::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    let agent = Agent {
+        name: "Test".into(),
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+    };
+    store.save_agents(&[agent]).unwrap();
+    let mut app = App::load(Ok(store), RenderPreference::default());
+    app.test_listed_agent(0);
+    let target = ProbeTarget::Agent("Test".into());
+    assert!(
+        app.form
+            .probe_status(&target, "/bin/sleep", &["30".into()])
+            .is_some()
+    );
+    assert!(
+        app.form
+            .probe_status(&target, "/bin/sleep", &["5".into()])
+            .is_none()
+    );
+    app.edit_agent(0);
+    assert!(app.form.active_probe.is_none());
+    app.test_form_agent();
+    assert!(app.form.form_status().is_some());
+    app.form.program = TextEdit::new("/bin/true");
+    assert!(app.form.form_status().is_none());
+    app.form.clear();
+    assert!(app.form.active_probe.is_none());
+    app.edit_agent(0);
+    app.test_listed_agent(0);
+    app.save_agent().unwrap();
+    assert!(app.form.active_probe.is_none());
+    app.test_listed_agent(0);
+    app.remove_agent(0).unwrap();
+    assert!(app.form.active_probe.is_none());
+    assert!(app.form.probe_results.is_empty());
+}
+
+#[test]
+fn removing_an_agent_does_not_send_its_model_default_to_the_fallback() {
+    use crate::{
+        rendering::RenderPreference,
+        storage::{Project, Store},
+    };
+    use std::{collections::BTreeMap, time::Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "p".into(),
+            name: "Repo".into(),
+            path: dir.path().into(),
+            expanded: true,
+            default_agent: Some("Old".into()),
+            agent_defaults: BTreeMap::from([(
+                "Old".into(),
+                BTreeMap::from([("model".into(), "large".into())]),
+            )]),
+        }])
+        .unwrap();
+    let script = r#"
+read _
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read _
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"type":"select","id":"model","name":"Model","currentValue":"small","options":[{"name":"Small","value":"small"},{"name":"Large","value":"large"}]}]}}'
+read -r line
+printf '%s' "$line" > first-rpc
+read _
+"#;
+    store
+        .save_agents(&[
+            Agent {
+                name: "Old".into(),
+                program: "/bin/false".into(),
+                args: vec![],
+            },
+            Agent {
+                name: "Fallback".into(),
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+        ])
+        .unwrap();
+    let mut app = App::load(Ok(store), RenderPreference::default());
+    app.remove_agent(0).unwrap();
+    let session = &mut app.sessions[0].session;
+    assert_eq!(session.history.agent, "Fallback");
+    session
+        .start_with_prompt(app.store.as_ref().unwrap(), &app.agents[0], "hello", || {})
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        session.poll();
+        if let Ok(line) = std::fs::read_to_string(dir.path().join("first-rpc"))
+            && !line.is_empty()
+        {
+            assert!(line.contains("session/prompt"), "{line}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
