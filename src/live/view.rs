@@ -14,13 +14,13 @@ use crate::{
 use rune::{Cx, El, Key, KeyEvent, Mods, ScrollSpec, col, el, icon, row, text};
 use rune_adwaita::icons as adw_icons;
 use rune_kit_core::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, KitCx, KitEnv, Loader,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, KitCx, Loader,
     Markdown, MarkdownStyle, Placement, TextInput, scroll_bar,
 };
 use runestone::{
     composer::Composer,
     shell::{Desktop, Panes, Popup, scroll_edges},
-    theme::WindowTheme,
+    theme::ResolvedAppearance,
     transcript::plain_text,
 };
 
@@ -34,18 +34,16 @@ impl Desktop for App {
     fn actions(&self) -> &[Action<Self>] {
         &self.actions
     }
-    fn content(&self, cx: &mut Cx<Self>, style: &WindowTheme) -> Panes {
+    fn content(&self, cx: &mut Cx<Self>, style: &ResolvedAppearance<'_>) -> Panes {
         let k = cx.kit();
-        let panel = style.panel.kit(&KitEnv::of(cx));
+        let panel = style.panel();
         let mut main = col();
         if let Some(error) = &self.error {
             main = main.child(plain_text(error, &k).key("error").padding(14.));
         }
         let body = match self.page {
-            Page::Session(id) => self.conversation(id, &k, style, &KitEnv::of(cx)),
-            Page::Settings => {
-                self.settings_view(&k, style, &KitEnv::of(cx), cx.is_reduced_motion())
-            }
+            Page::Session(id) => self.conversation(id, &k, style),
+            Page::Settings => self.settings_view(&k, style),
             Page::Empty => self.empty_state(&k),
         };
         Panes {
@@ -133,7 +131,7 @@ impl App {
         col().w_full().h_full().center().child(content)
     }
 
-    fn conversation(&self, conv_id: usize, k: &Kit, style: &WindowTheme, env: &KitEnv) -> El {
+    fn conversation(&self, conv_id: usize, k: &Kit, style: &ResolvedAppearance<'_>) -> El {
         let Some(c) = self.find_session(conv_id) else {
             return self.empty_state(k);
         };
@@ -223,7 +221,7 @@ impl App {
             body = body.child(plain_text(error, k).padding(12.));
         }
         if let Phase::Disconnected { error, stderr } = &session.phase {
-            body = body.child(self.diagnostic_card(conv_id, c, error, stderr, style, env));
+            body = body.child(self.diagnostic_card(conv_id, c, error, stderr, style));
         }
 
         if session.phase == Phase::Draft && c.rows.is_empty() {
@@ -315,7 +313,6 @@ impl App {
                 },
                 None,
                 style,
-                env,
                 |source, k| {
                     Markdown::new(source)
                         .selectable(true)
@@ -336,7 +333,7 @@ impl App {
         }
 
         if let Some(request) = session.requests.front() {
-            body = body.child(self.approval_card(conv_id, c, request, style, env));
+            body = body.child(self.approval_card(conv_id, c, request, style));
         }
 
         let can_send =
@@ -369,7 +366,6 @@ impl App {
             submit: Self::submit,
             top: attachments_bar,
             actions: Some(footer),
-            suggest: None,
         }
         .build_with(&c.draft, k, |area| {
             area.on_change(|s: &mut Self, tx: &mut Tx| s.sync_composer_suggest(tx))
@@ -392,11 +388,10 @@ impl App {
         c: &Conversation,
         error: &str,
         stderr: &str,
-        style: &WindowTheme,
-        env: &KitEnv,
+        style: &ResolvedAppearance<'_>,
     ) -> El {
-        let card_kit = style.card.kit(env);
-        let recessed = style.recessed.kit(env);
+        let card_kit = style.card();
+        let recessed = style.recessed();
         let retry_label = if c.session.history.remote.is_some() {
             "Reconnect"
         } else {

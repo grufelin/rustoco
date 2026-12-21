@@ -60,15 +60,12 @@ impl<S> Action<S> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlay {
     Menu {
         anchor: &'static str,
     },
-    Popover {
-        anchor: &'static str,
-        id: &'static str,
-    },
+    Popover(PopoverState),
     Palette,
     Dialog {
         id: &'static str,
@@ -76,91 +73,155 @@ pub enum Overlay {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopoverState {
+    pub id: &'static str,
+    pub anchor: String,
+    behavior: PopoverBehavior,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PopoverBehavior {
+    Interactive { child_menu: Option<&'static str> },
+    Passive,
+}
+
+impl Overlay {
+    pub fn popover(id: &'static str, anchor: impl Into<String>) -> Self {
+        Self::Popover(PopoverState {
+            id,
+            anchor: anchor.into(),
+            behavior: PopoverBehavior::Interactive { child_menu: None },
+        })
+    }
+
+    fn passive(&self) -> bool {
+        matches!(
+            self,
+            Self::Popover(PopoverState {
+                behavior: PopoverBehavior::Passive,
+                ..
+            })
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Overlays {
     active: Option<Overlay>,
-    anchor_override: Option<String>,
-    passive: bool,
-    menu: Option<&'static str>,
+    return_editor: Option<String>,
     query: TextEdit,
     pub toast: Option<String>,
 }
 
 impl Overlays {
-    pub fn active(&self) -> Option<Overlay> {
-        self.active
+    pub fn active(&self) -> Option<&Overlay> {
+        self.active.as_ref()
     }
 
-    /// The open child menu in the active popover.
+    pub fn is_passive(&self) -> bool {
+        self.active().is_some_and(Overlay::passive)
+    }
+
+    fn owns_focus(&self) -> bool {
+        self.active.is_some() && !self.is_passive()
+    }
+
     pub fn menu(&self) -> Option<&'static str> {
-        self.menu
+        let Overlay::Popover(panel) = self.active()? else {
+            return None;
+        };
+        match panel.behavior {
+            PopoverBehavior::Interactive { child_menu } => child_menu,
+            PopoverBehavior::Passive => None,
+        }
+    }
+
+    fn child_menu(&mut self) -> Option<&mut Option<&'static str>> {
+        let Overlay::Popover(panel) = self.active.as_mut()? else {
+            return None;
+        };
+        match &mut panel.behavior {
+            PopoverBehavior::Interactive { child_menu } => Some(child_menu),
+            PopoverBehavior::Passive => None,
+        }
     }
 
     pub fn toggle_menu(&mut self, id: &'static str) {
-        self.menu = if self.menu == Some(id) {
-            None
-        } else {
-            Some(id)
-        };
+        if let Some(menu) = self.child_menu() {
+            *menu = if *menu == Some(id) { None } else { Some(id) };
+        }
     }
 
     pub fn close_menu(&mut self) {
-        self.menu = None;
+        if let Some(menu) = self.child_menu() {
+            *menu = None;
+        }
     }
 
     pub fn open(&mut self, overlay: Overlay, tx: &mut Tx) {
-        if self.active.is_none() {
-            tx.save_menu_return_focus();
+        if overlay.passive() {
+            self.show_passive(overlay);
+            return;
         }
-        self.active = Some(overlay);
-        self.anchor_override = None;
-        self.passive = false;
-        self.menu = None;
+        // Keep the first return target through menu -> dialog replacements.
+        // Rune saves a leaf key. Editors share "input", so prefer the focused
+        // editor's anchor when replacing suggestions.
+        if !self.owns_focus() {
+            match self.active() {
+                Some(Overlay::Popover(panel)) if tx.focus_within(&panel.anchor) => {
+                    self.return_editor = Some(panel.anchor.clone());
+                }
+                _ => tx.save_menu_return_focus(),
+            }
+        }
         match overlay {
             Overlay::Palette => {
                 self.query = TextEdit::default();
                 tx.focus("command-search", true);
             }
-            Overlay::Menu { .. } | Overlay::Popover { .. }
+            Overlay::Menu { .. } | Overlay::Popover(_)
                 if tx.by_keys() && tx.text_selection().is_none() =>
             {
                 tx.focus("popup-body", true);
             }
             _ => (),
         }
+        self.active = Some(overlay);
     }
 
-    /// Open a popover anchored to a dynamic element key (e.g. a row menu button).
     pub fn open_popover_at(&mut self, id: &'static str, anchor: impl Into<String>, tx: &mut Tx) {
-        self.open(Overlay::Popover { anchor: "", id }, tx);
-        self.anchor_override = Some(anchor.into());
+        self.open(Overlay::popover(id, anchor), tx);
     }
 
-    /// Open a non-blocking popover that keeps focus in the active input (e.g. autocomplete).
+    /// Leave focus in the editor. A late suggestion cannot replace a dialog or menu.
     pub fn open_passive_popover(&mut self, id: &'static str, anchor: impl Into<String>) {
-        self.active = Some(Overlay::Popover { anchor: "", id });
-        self.anchor_override = Some(anchor.into());
-        self.passive = true;
-        self.menu = None;
+        self.show_passive(Overlay::Popover(PopoverState {
+            id,
+            anchor: anchor.into(),
+            behavior: PopoverBehavior::Passive,
+        }));
     }
 
-    pub fn is_passive(&self) -> bool {
-        self.passive && self.active.is_some()
+    fn show_passive(&mut self, overlay: Overlay) {
+        if !self.owns_focus() {
+            self.active = Some(overlay);
+        }
     }
 
     pub fn dismiss(&mut self, tx: &mut Tx) -> bool {
-        if self.menu.take().is_some() {
-            true
-        } else if self.active.take().is_some() {
-            self.anchor_override = None;
-            let was_passive = std::mem::take(&mut self.passive);
-            if !was_passive {
-                tx.restore_menu_return_focus();
-            }
-            true
-        } else {
-            self.toast.take().is_some()
+        if self.child_menu().and_then(Option::take).is_some() {
+            return true;
         }
+        let Some(overlay) = self.active.take() else {
+            return self.toast.take().is_some();
+        };
+        if let Some(editor) = self.return_editor.take() {
+            tx.return_focus(editor, true);
+        } else if !overlay.passive() {
+            tx.restore_menu_return_focus();
+        }
+        true
     }
 }
 
@@ -169,12 +230,12 @@ pub fn trigger<S: Desktop>(button: El, overlay: Overlay) -> El {
     button
         .keeps_text_selection()
         .preserve_focus_on_press(true)
-        .on_press(move |s: &mut S, tx: &mut Tx| s.shell_mut().overlays.open(overlay, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.shell_mut().overlays.open(overlay.clone(), tx))
 }
 
 fn invoke<S: Desktop>(s: &mut S, run: fn(&mut S, &mut Tx), tx: &mut Tx) {
     // Retain the original focus target when a command replaces the menu with a dialog.
-    let previous = s.shell().overlays.active;
+    let previous = s.shell().overlays.active.clone();
     run(s, tx);
     if s.shell().overlays.active == previous {
         s.shell_mut().overlays.dismiss(tx);
@@ -241,52 +302,18 @@ pub(crate) fn layers<S: Desktop>(s: &S, cx: &mut Cx<S>) -> Vec<El> {
             Toast::new("toast", message).on_close(|s: &mut S| s.shell_mut().overlays.toast = None);
         layers.push(ToastRegion::new().toast(toast.build(&k)).build(&k));
     }
-    let Some(active) = overlays.active else {
+    let Some(active) = overlays.active() else {
         return layers;
     };
     let close = |s: &mut S, tx: &mut Tx| {
         s.shell_mut().overlays.dismiss(tx);
     };
-    match active {
-        Overlay::Menu { anchor } | Overlay::Popover { anchor, .. } => {
-            let panel = match active {
-                Overlay::Popover { id, .. } => s.popover(id, cx),
-                _ => commands(s, &k, false).into(),
-            };
-            let anchor_key = overlays.anchor_override.as_deref().unwrap_or(anchor);
-            let mut popup = Vec::new();
-            let mut popover = Popover::new("popup")
-                .anchor_key(anchor_key)
-                .open(true)
-                .placement(panel.placement)
-                .width(panel.width)
-                .padding(8.)
-                .on_close_tx(close)
-                .child(
-                    col()
-                        .key("popup-body")
-                        .max_h(panel.max_height)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(panel.body),
-                );
-            if overlays.passive {
-                popover = popover.non_blocking_dismiss(true);
-            }
-            popover.build_overlay(&k, &mut popup);
-            if overlays.menu().is_some() && !panel.menus.is_empty() {
-                popup.push(scrim_tx("popup-menu-scrim", |s: &mut S, _| {
-                    s.shell_mut().overlays.close_menu();
-                }));
-            }
-            for layer in popup.into_iter().chain(panel.menus) {
-                layers.push(layer.keeps_text_selection().preserve_focus_on_press(true));
-            }
-        }
+    let (anchor_key, panel) = match active {
+        Overlay::Popover(panel) => (panel.anchor.as_str(), s.popover(panel.id, cx)),
+        Overlay::Menu { anchor } => (*anchor, commands(s, &k, false).into()),
         Overlay::Palette | Overlay::Dialog { .. } => {
             let (id, title, body) = match active {
-                Overlay::Dialog { id, title } => (id, title, s.dialog(id, cx)),
+                Overlay::Dialog { id, title } => (*id, *title, s.dialog(id, cx)),
                 _ => ("palette", "Commands", commands(s, &k, true)),
             };
             Dialog::new(id, title)
@@ -298,7 +325,37 @@ pub(crate) fn layers<S: Desktop>(s: &S, cx: &mut Cx<S>) -> Vec<El> {
                 .child(body)
                 .on_close_tx(close)
                 .build(&k, &mut layers);
+            return layers;
         }
+    };
+    let mut popup = Vec::new();
+    let mut popover = Popover::new("popup")
+        .anchor_key(anchor_key)
+        .open(true)
+        .placement(panel.placement)
+        .width(panel.width)
+        .padding(8.)
+        .on_close_tx(close)
+        .child(
+            col()
+                .key("popup-body")
+                .max_h(panel.max_height)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(panel.body),
+        );
+    if overlays.is_passive() {
+        popover = popover.non_blocking_dismiss(true);
+    }
+    popover.build_overlay(&k, &mut popup);
+    if overlays.menu().is_some() && !panel.menus.is_empty() {
+        popup.push(scrim_tx("popup-menu-scrim", |s: &mut S, _| {
+            s.shell_mut().overlays.close_menu();
+        }));
+    }
+    for layer in popup.into_iter().chain(panel.menus) {
+        layers.push(layer.keeps_text_selection().preserve_focus_on_press(true));
     }
     layers
 }

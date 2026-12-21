@@ -8,10 +8,10 @@ use crate::{
 };
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit_core::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, KitEnv, Switch,
-    TextInput, scroll_bar,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, Switch, TextInput,
+    scroll_bar,
 };
-use runestone::{shell::scroll_edges, theme::WindowTheme};
+use runestone::{shell::scroll_edges, theme::ResolvedAppearance};
 use std::{collections::HashMap, time::Duration};
 
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -305,15 +305,10 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn settings_view(
-        &self,
-        k: &Kit,
-        style: &WindowTheme,
-        env: &KitEnv,
-        reduced_motion: bool,
-    ) -> El {
-        let card_kit = style.card.kit(env);
-        let recessed = style.recessed.kit(env);
+    pub(super) fn settings_view(&self, k: &Kit, style: &ResolvedAppearance<'_>) -> El {
+        let reduced_motion = style.reduced_motion();
+        let card_kit = style.card();
+        let recessed = style.recessed();
         let section_heading = |title: &str| {
             text(title)
                 .font(k.ty.small_medium)

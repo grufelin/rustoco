@@ -60,7 +60,7 @@ impl Simulation {
                     s.open(Section::Stress)
                 }),
                 Action::new("appearance", "Settings", "mod+i", |s, tx| {
-                    s.shell.overlays.open(settings::PANEL, tx)
+                    s.shell.overlays.open(settings::panel(), tx)
                 }),
             ],
             config,

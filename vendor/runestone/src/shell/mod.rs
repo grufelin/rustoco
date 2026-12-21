@@ -2,19 +2,19 @@
 mod appearance;
 mod overlays;
 
+use crate::theme::{ResolvedAppearance, Theme};
 pub use appearance::Appearance;
-pub use overlays::{Action, Overlay, Overlays, Popup, trigger};
-use crate::theme::{Theme, WindowTheme};
+pub use overlays::{Action, Overlay, Overlays, PopoverState, Popup, trigger};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, col};
 use rune_kit_core::{KitCx, SplitPane, WindowTitlebar, root};
 
 /// App-owned content is built in the window kit scope. Use the other scopes
-/// on WindowTheme for nested surfaces and reduced_motion() for custom loops.
+/// on ResolvedAppearance for nested surfaces and reduced_motion() for custom loops.
 pub trait Desktop: Sized + 'static {
     fn shell(&self) -> &Shell;
     fn shell_mut(&mut self) -> &mut Shell;
     fn actions(&self) -> &[Action<Self>];
-    fn content(&self, cx: &mut Cx<Self>, style: &WindowTheme) -> Panes;
+    fn content(&self, cx: &mut Cx<Self>, style: &ResolvedAppearance<'_>) -> Panes;
     fn popover(&self, _id: &str, _cx: &mut Cx<Self>) -> Popup {
         rune::el().into()
     }
@@ -51,7 +51,7 @@ pub struct Panes {
 }
 
 /// Apply to a scroll viewport after attaching its ScrollSpec.
-pub fn scroll_edges(style: &WindowTheme, viewport: El, width: f32) -> El {
+pub fn scroll_edges(style: &ResolvedAppearance<'_>, viewport: El, width: f32) -> El {
     viewport.scroll_edge_fade(if style.reduced_motion() { 0. } else { width })
 }
 
@@ -85,11 +85,11 @@ pub fn on_key<S: Desktop>(s: &mut S, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn view<S: Desktop>(s: &S, cx: &mut Cx<S>) -> El {
     let shell = s.shell();
-    let (style, env) = shell.appearance.resolve(cx);
-    let chrome = style.chrome(&env);
-    cx.with_kit(&style.window, |cx| {
+    let style = shell.appearance.resolve(cx);
+    let chrome = &style.chrome;
+    cx.with_kit(&style.theme.window, |cx| {
         let k = cx.kit();
-        let panes = s.content(cx, style);
+        let panes = s.content(cx, &style);
         let header = panes.header.map(|bar| {
             bar.height(chrome.header_height.max(k.ty.ui.size + 26.))
                 .fill(chrome.header)
@@ -125,6 +125,6 @@ pub fn view<S: Desktop>(s: &S, cx: &mut Cx<S>) -> El {
             .children(header)
             .child(split.grow(1.).min_h(0.))
             .on_window_focus(|s: &mut S, focused, _| s.shell_mut().appearance.backdrop = !focused);
-        style.root(root(body, overlays::layers(s, cx)))
+        style.theme.root(root(body, overlays::layers(s, cx)))
     })
 }

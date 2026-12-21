@@ -1,5 +1,6 @@
+use super::Transcript;
 use crate::log::Log;
-use rune::{El, Icon, TextStyle, col, icon, row, text};
+use rune::{El, Icon, TextStyle, Tx, col, icon, row, text};
 use rune_kit_core::{Kit, Loader, scroll_bar};
 use std::rc::Rc;
 
@@ -24,8 +25,7 @@ impl<T> Row<T> {
 }
 
 pub enum Body<T = String> {
-    User(String),
-    UserWithAttachments {
+    User {
         text: String,
         attachments: Vec<String>,
     },
@@ -38,6 +38,15 @@ pub enum Body<T = String> {
     Disclosure(Disclosure),
     Reasoning(String),
     Tasks(Vec<Task>),
+}
+
+impl<T> Body<T> {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
 }
 
 pub struct Disclosure {
@@ -119,7 +128,73 @@ pub(crate) struct Surfaces {
 }
 
 impl Surfaces {
-    pub fn header(&self, d: &Disclosure, nested: bool) -> El {
+    pub(super) fn row<S: 'static, T>(
+        &self,
+        thread: &Rc<Transcript>,
+        items: &[Row<T>],
+        i: usize,
+        render: &impl Fn(&T, &Kit) -> El,
+        changed: fn(&mut S, u64, bool),
+    ) -> El {
+        let item = &items[i];
+        let id = item.id;
+        let depth = item.depth;
+        let body = match &item.body {
+            Body::Assistant(content) => render(content, &self.window),
+            Body::User { text, attachments } => self.bubble(text, attachments),
+            Body::Attention {
+                title,
+                text,
+                status,
+            } => self.notice(title, text, *status),
+            Body::Reasoning(value) => self.reasoning(value),
+            Body::Tasks(steps) => self.tasks(steps),
+            Body::Disclosure(d) => {
+                let key = format!("trace-{id}");
+                let expanded = d.expanded;
+                let target = thread.clone();
+                let last = items[i + 1..].iter().all(|child| child.depth > depth);
+                let header =
+                    self.header(d, depth > 0)
+                        .key(&key)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            changed(s, id, !expanded);
+                            target.disclosure_changed(last, &key, tx);
+                        });
+                // A stable parent lets Rune keep the header anchored across expansion.
+                let mut group = col().w_full().gap(5.).child(header);
+                if expanded && let Some(log) = &d.log {
+                    let pane = self.log::<S>(&format!("{}-log-{id}", thread.key), log);
+                    group = group.child(col().pl(26.).pb(5.).child(pane));
+                }
+                group
+            }
+        };
+        let gap = if i == 0 {
+            18.
+        } else if item.activity() && items[i - 1].activity() {
+            2.
+        } else {
+            16.
+        };
+        let row = col()
+            .w_full()
+            .items_center()
+            .px(20.)
+            .pt(gap)
+            .pb(if i + 1 == items.len() { 18. } else { 0. })
+            .child(
+                col()
+                    .key("column")
+                    .w_full()
+                    .max_w(810.)
+                    .pl(depth as f32 * 22.)
+                    .child(body),
+            );
+        thread.track_row::<S>(id, row)
+    }
+
+    fn header(&self, d: &Disclosure, nested: bool) -> El {
         let k = &self.window;
         let mut header = row()
             .w_full()
@@ -165,54 +240,45 @@ impl Surfaces {
                 .a11y_hidden(),
             )
     }
-    pub fn bubble(&self, value: &str) -> El {
+
+    fn bubble(&self, value: &str, attachments: &[String]) -> El {
         let k = &self.window;
-        col().w_full().items_end().pl(36.).child(
+        let content = if attachments.is_empty() {
             plain_text(value, k)
-                .key("message")
-                .max_w(660.)
-                .px(16.)
-                .py(11.)
-                .fill(k.c.info.bg)
-                .radius(15.),
-        )
-    }
-    pub fn bubble_with_attachments(&self, value: &str, attachments: &[String]) -> El {
-        if attachments.is_empty() {
-            return self.bubble(value);
-        }
-        let k = &self.window;
-        let mut chips = row().gap(6.).flex_wrap();
-        for (idx, label) in attachments.iter().enumerate() {
-            chips = chips.child(
-                text(label)
-                    .key(format!("message-attachment-{idx}"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_strong)
-                    .px(8.)
-                    .py(3.)
-                    .fill(k.c.page)
-                    .border(1., k.c.border_muted)
-                    .radius(6.)
-                    .max_w(240.)
-                    .truncate(),
-            );
-        }
-        let mut inner = col()
+        } else {
+            let mut chips = row().gap(6.).flex_wrap();
+            for (idx, label) in attachments.iter().enumerate() {
+                chips = chips.child(
+                    text(label)
+                        .key(format!("message-attachment-{idx}"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_strong)
+                        .px(8.)
+                        .py(3.)
+                        .fill(k.c.page)
+                        .border(1., k.c.border_muted)
+                        .radius(6.)
+                        .max_w(240.)
+                        .truncate(),
+                );
+            }
+            let mut content = col().gap(8.).child(chips);
+            if !value.trim().is_empty() {
+                content = content.child(plain_text(value, k));
+            }
+            content
+        };
+        let inner = content
             .key("message")
             .max_w(660.)
-            .gap(8.)
             .px(16.)
             .py(11.)
             .fill(k.c.info.bg)
-            .radius(15.)
-            .child(chips);
-        if !value.trim().is_empty() {
-            inner = inner.child(plain_text(value, k));
-        }
+            .radius(15.);
         col().w_full().items_end().pl(36.).child(inner)
     }
-    pub fn notice(&self, title: &str, value: &str, status: Status) -> El {
+
+    fn notice(&self, title: &str, value: &str, status: Status) -> El {
         let k = &self.card;
         let failed = status == Status::Failed;
         let ink = if failed {
@@ -251,7 +317,8 @@ impl Surfaces {
         }
         card
     }
-    pub fn reasoning(&self, value: &str) -> El {
+
+    fn reasoning(&self, value: &str) -> El {
         let k = &self.window;
         col()
             .key("reasoning")
@@ -260,7 +327,8 @@ impl Surfaces {
             .border_sides([0., 0., 0., 1.], k.c.border_base)
             .child(plain_text(value.trim_end(), k).color(k.c.text_muted))
     }
-    pub fn tasks(&self, steps: &[Task]) -> El {
+
+    fn tasks(&self, steps: &[Task]) -> El {
         let k = &self.card;
         let mut card = col()
             .key("tasks")
@@ -284,7 +352,8 @@ impl Surfaces {
         }
         card
     }
-    pub fn log<S: 'static>(&self, key: &str, log: &Rc<Log>) -> El {
+
+    fn log<S: 'static>(&self, key: &str, log: &Rc<Log>) -> El {
         let k = &self.recessed;
         let pane = log.pane::<S>(key, k.ty.small.mono(), k.c.std_text);
         col()

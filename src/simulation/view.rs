@@ -2,12 +2,12 @@ use super::*;
 use model::PlaybackState;
 
 use rune::{Cx, El, ScrollSpec, col, icon, row, text};
-use rune_kit_core::{Button, ButtonVariant, Kit, KitCx, KitEnv, scroll_bar};
+use rune_kit_core::{Button, ButtonVariant, Kit, KitCx, scroll_bar};
 use rune_kit_core::{Markdown, MarkdownStyle};
 use runestone::{
     composer::Composer,
     shell::{Desktop, Panes, Popup, scroll_edges, trigger},
-    theme::WindowTheme,
+    theme::ResolvedAppearance,
     transcript::plain_text,
 };
 
@@ -21,9 +21,9 @@ impl Desktop for Simulation {
     fn actions(&self) -> &[Action<Self>] {
         &self.actions
     }
-    fn content(&self, cx: &mut Cx<Self>, style: &WindowTheme) -> Panes {
+    fn content(&self, cx: &mut Cx<Self>, style: &ResolvedAppearance<'_>) -> Panes {
         let k = cx.kit();
-        let panel = style.panel.kit(&KitEnv::of(cx));
+        let panel = style.panel();
         let sidebar = self.sidebar(&panel, style);
         let main = if let Some(error) = &self.error {
             let help =
@@ -51,7 +51,6 @@ impl Desktop for Simulation {
                     |s| s.current().map_or(&[], |t| t.rows.as_slice()),
                     None,
                     style,
-                    &KitEnv::of(cx),
                     |source, k| {
                         Markdown::new(source)
                             .selectable(true)
@@ -76,7 +75,6 @@ impl Desktop for Simulation {
                     top: None,
                     actions: None,
                     placeholder: "Add a local note with Enter…",
-                    suggest: None,
                 }
                 .build(&t.draft, &k);
                 body = body.child(transcript.key("reading")).child(
@@ -117,7 +115,7 @@ impl Desktop for Simulation {
 }
 
 impl Simulation {
-    fn sidebar(&self, k: &Kit, style: &WindowTheme) -> El {
+    fn sidebar(&self, k: &Kit, style: &ResolvedAppearance<'_>) -> El {
         let d = &self.data;
         let cases = self.cases();
         let mut list = col()
@@ -211,7 +209,7 @@ impl Simulation {
             nav("settings", "Settings", &icons::SETTINGS, active, false)
                 .mt(4.)
                 .expanded(active),
-            settings::PANEL,
+            settings::panel(),
         ));
         col()
             .key("sidebar-scope")

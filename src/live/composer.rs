@@ -223,10 +223,7 @@ impl App {
     pub(super) fn is_suggest_popover_open(&self) -> bool {
         matches!(
             self.shell.overlays.active(),
-            Some(Overlay::Popover {
-                id: "composer-suggest",
-                ..
-            })
+            Some(Overlay::Popover(panel)) if panel.id == "composer-suggest"
         )
     }
 

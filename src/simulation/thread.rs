@@ -61,7 +61,7 @@ impl Thread {
             let next = self.ids.len() as u64;
             let id = *self.ids.entry(projected.id).or_insert(next);
             let body = match projected.kind {
-                UserMessage { text } => Body::User(text),
+                UserMessage { text } => Body::user(text),
                 AssistantMessage { text, .. } => Body::Assistant(text),
                 Attention {
                     title,
@@ -229,5 +229,5 @@ fn mark(status: ExecutionStatus) -> Status {
 
 // Notes stay below the recording even as new recorded items arrive.
 fn note(index: usize, value: &str) -> Row {
-    Row::new(u64::MAX - index as u64, Body::User(value.to_owned()))
+    Row::new(u64::MAX - index as u64, Body::user(value))
 }

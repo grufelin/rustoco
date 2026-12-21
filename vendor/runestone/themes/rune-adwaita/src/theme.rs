@@ -103,6 +103,37 @@ pub fn build_kit(t: &AdwaitaTokens) -> Kit {
 }
 
 fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
+    let (elevation, popup_edge) = elevation(t, reduced);
+    let mut k = Kit {
+        dark: t.dark,
+        c: palette(t, surface, reduced),
+        elevation,
+        glyph: GLYPHS,
+        ty: typography(t),
+        radius: radii(t),
+        motion: motion(t),
+        blend_over: None,
+        ring: None,
+        invalid_text: false,
+        segments_fit_labels: true,
+        popover_escape: true,
+        forced: None,
+        metrics: Metrics::default(),
+        roles: TextRoles::default()
+            .with(TextRole::Meta, t.fg.secondary)
+            .with(TextRole::Link, t.custom.accent_text)
+            .with(TextRole::Code, t.fg.primary)
+            .with(TextRole::Added, t.status.success)
+            .with(TextRole::Removed, t.status.danger)
+            .with(TextRole::Error, t.custom.error_text),
+    };
+
+    control_metrics(&mut k, t);
+    overlay_metrics(&mut k, t, surface, popup_edge);
+    k
+}
+
+fn palette(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Palette {
     let page = match surface {
         Surface::Window => t.surface.window,
         Surface::Panel => t.surface.panel,
@@ -115,7 +146,7 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         t.surface.control
     };
     let status_bg = |status: Color| mix_srgb(page, status, 0.14);
-    let palette = Palette {
+    Palette {
         page,
         bg_base: if surface == Surface::Recessed {
             page
@@ -213,11 +244,13 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         std_icon_invert: t.fg.on_accent,
         std_icon_strong: t.fg.primary,
         std_text: t.fg.primary,
-    };
+    }
+}
 
+fn typography(t: &AdwaitaTokens) -> Type {
     let lh_normal = (t.sizes.base * t.line_heights.normal * 2.0).round() / 2.0;
     let lh_sm = (t.sizes.sm * t.line_heights.normal * 2.0).round() / 2.0;
-    let ty = Type {
+    Type {
         ui: TextStyle::new(t.sizes.base, t.weights.regular).lh(lh_normal),
         ui_medium: TextStyle::new(t.sizes.base, t.weights.bold).lh(lh_normal),
         ui_compact: TextStyle::new(t.sizes.base, t.weights.regular).lh(20.0),
@@ -232,19 +265,23 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         mono: TextStyle::new(t.sizes.sm, t.weights.regular)
             .mono()
             .lh(lh_sm),
-    };
+    }
+}
 
-    let radius = Radius {
+fn radii(t: &AdwaitaTokens) -> Radius {
+    Radius {
         xs: 4.0,
         sm: t.radius.sm,
         md: t.radius.md,
         lg: t.radius.lg,
         xl: t.radius.window,
-    };
+    }
+}
 
+fn motion(t: &AdwaitaTokens) -> Motion {
     // Adwaita motion: 200ms ease-out fills, 100ms switch travel. Reduced motion skips both automatically.
     let fill_tween = Curve::tween(t.motion.normal_s, Easing::EASE_OUT);
-    let motion = Motion {
+    Motion {
         control: Spring::new(t.motion.fast_s, 0.0),
         overlay: Spring::new(t.motion.normal_s, 0.0),
         disclosure: Spring::new(t.motion.normal_s, 0.0),
@@ -252,8 +289,10 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         press: None,
     }
     .hover_motion(fill_tween, fill_tween)
-    .press_motion(fill_tween, fill_tween);
+    .press_motion(fill_tween, fill_tween)
+}
 
+fn elevation(t: &AdwaitaTokens, reduced: bool) -> (Elevation, Color) {
     // Select draws its edge via elevation. Popover has a real border of its own.
     let outline = |color| Shadow {
         spread: t.border_metrics.width,
@@ -279,31 +318,10 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
     };
     elevation.floating.push(outline(popup_edge));
     elevation.floating.extend_from_slice(&elevation.md);
+    (elevation, popup_edge)
+}
 
-    let mut k = Kit {
-        dark: t.dark,
-        c: palette,
-        elevation,
-        glyph: GLYPHS,
-        ty,
-        radius,
-        motion,
-        blend_over: None,
-        ring: None,
-        invalid_text: false,
-        segments_fit_labels: true,
-        popover_escape: true,
-        forced: None,
-        metrics: Metrics::default(),
-        roles: TextRoles::default()
-            .with(TextRole::Meta, t.fg.secondary)
-            .with(TextRole::Link, t.custom.accent_text)
-            .with(TextRole::Code, t.fg.primary)
-            .with(TextRole::Added, t.status.success)
-            .with(TextRole::Removed, t.status.danger)
-            .with(TextRole::Error, t.custom.error_text),
-    };
-
+fn control_metrics(k: &mut Kit, t: &AdwaitaTokens) {
     let btn = |height, padding_x, radius| ButtonMetrics {
         height,
         padding_x,
@@ -363,7 +381,7 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         radius: t.radius.sm,
         border_width: t.border_metrics.width,
         border_color: t.border.default,
-        label: ty.small_medium,
+        label: k.ty.small_medium,
         fill: Some(t.surface.control),
         text_color: Some(t.fg.secondary),
     });
@@ -375,8 +393,7 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         stage_bar_border_width: t.border_metrics.width,
         stage_bar_border_color: Some(t.border.default),
     });
-    k.metrics.popup_backdrop = Some(PopupBackdrop::NONE);
-    k.metrics.switch_look = Some(SwitchLook::flat(&k));
+    k.metrics.switch_look = Some(SwitchLook::flat(k));
     k.metrics.focus_ring = Some(FocusRingMetrics {
         width: t.border_metrics.focus_width,
         offset: 1.0,
@@ -390,7 +407,7 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         focus_offset: 1.0,
     });
     k.metrics.text_area = Some(TextAreaMetrics {
-        style: ty.ui,
+        style: k.ty.ui,
         padding: 9.0,
     });
     k.metrics.text_area_min_height = Some(60.0);
@@ -428,6 +445,25 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         track_radius: t.radius.round,
         fill_radius: t.radius.round,
     });
+    k.metrics.callout = Some(CalloutMetrics {
+        padding_x: 14.0,
+        padding_y: 10.0,
+        gap: 12.0,
+        radius: t.radius.md,
+        border_width: 0.0,
+        neutral_fill: Some(t.surface.panel),
+        neutral_border: Some(t.border.default),
+    });
+    k.metrics.badge = Some(BadgeMetrics {
+        height: 24.0,
+        padding_x: 10.0,
+        radius: t.radius.round,
+        border_width: 0.0,
+    });
+}
+
+fn overlay_metrics(k: &mut Kit, t: &AdwaitaTokens, surface: Surface, popup_edge: Color) {
+    k.metrics.popup_backdrop = Some(PopupBackdrop::NONE);
     k.metrics.dialog = Some(DialogMetrics {
         radius: t.radius.window,
         padding: 22.0,
@@ -474,23 +510,6 @@ fn on_surface(t: &AdwaitaTokens, surface: Surface, reduced: bool) -> Kit {
         chevron: 14.0,
         chevron_box: 18.0,
     });
-    k.metrics.callout = Some(CalloutMetrics {
-        padding_x: 14.0,
-        padding_y: 10.0,
-        gap: 12.0,
-        radius: t.radius.md,
-        border_width: 0.0,
-        neutral_fill: Some(t.surface.panel),
-        neutral_border: Some(t.border.default),
-    });
-    k.metrics.badge = Some(BadgeMetrics {
-        height: 24.0,
-        padding_x: 10.0,
-        radius: t.radius.round,
-        border_width: 0.0,
-    });
-
-    k
 }
 
 /// Flat primitive Adwaita button skin for a suggested (primary blue) action.

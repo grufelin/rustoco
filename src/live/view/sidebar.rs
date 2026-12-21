@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn sidebar(&self, k: &Kit, style: &WindowTheme) -> El {
+    pub(super) fn sidebar(&self, k: &Kit, style: &ResolvedAppearance<'_>) -> El {
         let orphans = self.orphan_sessions();
         let mut list = col().key("sessions").gap(6.).scroll(ScrollSpec {
             stick_bottom: false,
@@ -286,7 +286,12 @@ impl App {
             )
     }
 
-    pub(super) fn session_row(&self, c: &Conversation, k: &Kit, style: &WindowTheme) -> El {
+    pub(super) fn session_row(
+        &self,
+        c: &Conversation,
+        k: &Kit,
+        style: &ResolvedAppearance<'_>,
+    ) -> El {
         let conv_id = c.id;
         let selected = self.page == Page::Session(conv_id);
         let title = c.session.history.title.clone();

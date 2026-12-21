@@ -301,30 +301,26 @@ impl Conversation {
             let id = row_id(i, ROW_ITEM);
             match &self.session.history.messages[i] {
                 Message::User(msg) => {
-                    if msg.attachments.is_empty() {
-                        self.rows.push(Row::new(id, Body::User(msg.text.clone())));
-                    } else {
-                        let attachments = msg
-                            .attachments
-                            .iter()
-                            .map(|att| match att.kind {
-                                crate::storage::AttachmentKind::Mention => {
-                                    format!("@{}", att.name)
-                                }
-                                crate::storage::AttachmentKind::Image => {
-                                    format!("Image: {}", att.name)
-                                }
-                                crate::storage::AttachmentKind::File => att.name.clone(),
-                            })
-                            .collect();
-                        self.rows.push(Row::new(
-                            id,
-                            Body::UserWithAttachments {
-                                text: msg.text.clone(),
-                                attachments,
-                            },
-                        ));
-                    }
+                    let attachments = msg
+                        .attachments
+                        .iter()
+                        .map(|att| match att.kind {
+                            crate::storage::AttachmentKind::Mention => {
+                                format!("@{}", att.name)
+                            }
+                            crate::storage::AttachmentKind::Image => {
+                                format!("Image: {}", att.name)
+                            }
+                            crate::storage::AttachmentKind::File => att.name.clone(),
+                        })
+                        .collect();
+                    self.rows.push(Row::new(
+                        id,
+                        Body::User {
+                            text: msg.text.clone(),
+                            attachments,
+                        },
+                    ));
                 }
                 Message::Assistant(text) => {
                     self.rows.push(Row::new(id, Body::Assistant(text.clone())));

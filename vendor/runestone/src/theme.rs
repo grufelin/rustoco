@@ -5,6 +5,7 @@ use rune::{Anim, Color, Cx, El, Spring};
 use rune_kit_core::{
     ButtonSkin, Elevation, Kit, KitEnv, KitTheme, Motion, PopupBackdrop, ScrollBarStyle,
 };
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -42,7 +43,44 @@ pub struct WindowTheme {
     chrome: fn(&KitEnv, bool) -> Chrome,
 }
 
+/// One frame's effective environment, shared by the shell and application.
+pub struct ResolvedAppearance<'a> {
+    pub theme: &'a WindowTheme,
+    pub env: KitEnv,
+    pub chrome: Chrome,
+}
+
+impl ResolvedAppearance<'_> {
+    pub fn window(&self) -> Rc<Kit> {
+        self.theme.window.kit(&self.env)
+    }
+
+    pub fn panel(&self) -> Rc<Kit> {
+        self.theme.panel.kit(&self.env)
+    }
+
+    pub fn card(&self) -> Rc<Kit> {
+        self.theme.card.kit(&self.env)
+    }
+
+    pub fn recessed(&self) -> Rc<Kit> {
+        self.theme.recessed.kit(&self.env)
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.theme.reduced_motion()
+    }
+}
+
 impl WindowTheme {
+    pub fn resolve(&self, env: KitEnv) -> ResolvedAppearance<'_> {
+        ResolvedAppearance {
+            theme: self,
+            env,
+            chrome: self.chrome(&env),
+        }
+    }
+
     pub fn chrome(&self, env: &KitEnv) -> Chrome {
         let mut chrome = (self.chrome)(env, self.backdrop);
         if self.reduced {
@@ -127,6 +165,18 @@ impl Theme {
             variants: [false, true]
                 .map(|backdrop| [false, true].map(|reduced| variant(backdrop, reduced))),
         }
+    }
+
+    /// Adapt each cached scope once when appearance preferences change.
+    pub(crate) fn map_kits(&self, adapt: impl Fn(KitTheme) -> KitTheme) -> Self {
+        let mut result = self.clone();
+        for style in result.variants.iter_mut().flatten() {
+            style.window = adapt(style.window.clone());
+            style.panel = adapt(style.panel.clone());
+            style.card = adapt(style.card.clone());
+            style.recessed = adapt(style.recessed.clone());
+        }
+        result
     }
 
     /// Call after any cx.reduced_motion override for this frame.

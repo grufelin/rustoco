@@ -3,10 +3,9 @@ use rune::{ColorScheme, Cx, El, FontSmoothing, Tx, col, row, text};
 use rune_kit_core::{Kit, KitCx, Placement, Select, SelectAppearance, Switch};
 use runestone::shell::{Overlay, Popup};
 
-pub const PANEL: Overlay = Overlay::Popover {
-    anchor: "settings",
-    id: "settings",
-};
+pub fn panel() -> Overlay {
+    Overlay::popover("settings", "settings")
+}
 
 struct Settings<'a> {
     kit: &'a Kit,

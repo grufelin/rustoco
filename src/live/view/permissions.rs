@@ -6,11 +6,10 @@ impl App {
         conv_id: usize,
         c: &Conversation,
         request: &crate::session::Permission,
-        style: &WindowTheme,
-        env: &KitEnv,
+        style: &ResolvedAppearance<'_>,
     ) -> El {
-        let card_kit = style.card.kit(env);
-        let recessed = style.recessed.kit(env);
+        let card_kit = style.card();
+        let recessed = style.recessed();
         let agent = &c.session.history.agent;
         let queue_len = c.session.requests.len();
         let preview_log = c.permission_log();
