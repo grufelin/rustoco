@@ -177,7 +177,12 @@ fn live_settings_agent_add_edit_remove_and_malformed_file_protection() {
     click(&mut rt, "agent-name");
     type_text(&mut rt, "LocalACP");
     click(&mut rt, "program");
-    type_text(&mut rt, "/bin/echo");
+    type_text(&mut rt, "/bin/");
+    click(&mut rt, "project-menu-proj-1");
+    assert!(rt.find("menu-project-remove").is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    advance(&mut rt, 0.2);
+    type_text(&mut rt, "echo");
     click(&mut rt, "arguments");
     type_text(&mut rt, r#"["acp"]"#);
     click(&mut rt, "save-agent");

@@ -162,6 +162,7 @@ impl App {
         let mut shell = Shell::new(rune_adwaita::theme());
         shell.appearance.set_text_weight(Some(400.));
         shell.sidebar_ratio = 0.24;
+        shell.overlays.editor_anchors = settings::EDITOR_ANCHORS;
 
         let mut error = None;
         let mut appearance = AppearancePreference::default();

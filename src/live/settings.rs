@@ -17,6 +17,11 @@ use std::{collections::HashMap, time::Duration};
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_STDERR_LINES: usize = 8;
 
+const AGENT_NAME: &str = "agent-name";
+const PROGRAM: &str = "program";
+const ARGUMENTS: &str = "arguments";
+pub(super) const EDITOR_ANCHORS: &[&str] = &[AGENT_NAME, PROGRAM, ARGUMENTS];
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProbeTarget {
     Agent(String),
@@ -770,15 +775,15 @@ impl App {
                     .font(card_kit.ty.ui_medium)
                     .color(card_kit.c.text_strong),
             )
-            .child(field("Name", "agent-name", &self.form.name, |s| {
+            .child(field("Name", AGENT_NAME, &self.form.name, |s| {
                 &mut s.form.name
             }))
-            .child(field("Executable", "program", &self.form.program, |s| {
+            .child(field("Executable", PROGRAM, &self.form.program, |s| {
                 &mut s.form.program
             }))
             .child(field(
                 "Arguments · JSON array, e.g. [\"acp\"]",
-                "arguments",
+                ARGUMENTS,
                 &self.form.args,
                 |s| &mut s.form.args,
             ));

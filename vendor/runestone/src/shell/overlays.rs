@@ -111,6 +111,10 @@ pub struct Overlays {
     active: Option<Overlay>,
     return_editor: Option<String>,
     query: TextEdit,
+    /// Unique container keys for editors that share an inner focus key, such
+    /// as Rune Kit's `TextInput` and `TextArea`. A passive popover already
+    /// supplies its own editor anchor.
+    pub editor_anchors: &'static [&'static str],
     pub toast: Option<String>,
 }
 
@@ -159,20 +163,29 @@ impl Overlays {
         }
     }
 
+    fn focused_editor(&self, tx: &Tx) -> Option<&str> {
+        if let Some(Overlay::Popover(panel)) = self.active()
+            && tx.focus_within(&panel.anchor)
+        {
+            return Some(&panel.anchor);
+        }
+        self.editor_anchors
+            .iter()
+            .copied()
+            .find(|key| tx.focus_within(key))
+    }
+
     pub fn open(&mut self, overlay: Overlay, tx: &mut Tx) {
         if overlay.passive() {
             self.show_passive(overlay);
             return;
         }
         // Keep the first return target through menu -> dialog replacements.
-        // Rune saves a leaf key. Editors share "input", so prefer the focused
-        // editor's anchor when replacing suggestions.
+        // Rune saves only the leaf key, which may be "input" for several editors.
         if !self.owns_focus() {
-            match self.active() {
-                Some(Overlay::Popover(panel)) if tx.focus_within(&panel.anchor) => {
-                    self.return_editor = Some(panel.anchor.clone());
-                }
-                _ => tx.save_menu_return_focus(),
+            self.return_editor = self.focused_editor(tx).map(str::to_owned);
+            if self.return_editor.is_none() {
+                tx.save_menu_return_focus();
             }
         }
         match overlay {
