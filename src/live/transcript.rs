@@ -1,9 +1,9 @@
 use super::{Phase, Session, TextEdit};
 use crate::{
-    acp::{self, MAX_IMAGE_ATTACHMENT_BYTES, PromptPart, format_byte_size, path_to_file_uri},
-    icons,
+    acp, icons,
+    prompt::ComposerAttachment,
     session::Permission,
-    storage::{AttachmentKind, Message, PlanEntry, SavedAttachment, ToolContent, ToolLocation},
+    storage::{Message, PlanEntry, ToolContent, ToolLocation},
 };
 use rune::Icon;
 use runestone::{
@@ -13,8 +13,6 @@ use runestone::{
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::Read,
     path::PathBuf,
     rc::Rc,
 };
@@ -41,178 +39,6 @@ pub(super) enum SessionStatus {
     Disconnected,
     Draft,
     Saved,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ComposerAttachment {
-    File {
-        path: PathBuf,
-        name: String,
-        is_image: bool,
-        mime_type: Option<String>,
-        bytes: Option<u64>,
-    },
-    ClipboardImage {
-        id: u64,
-        name: String,
-        mime_type: String,
-        png_bytes: Vec<u8>,
-        size: (u32, u32),
-    },
-}
-
-impl ComposerAttachment {
-    pub fn display_name(&self) -> &str {
-        match self {
-            Self::File { name, .. } | Self::ClipboardImage { name, .. } => name,
-        }
-    }
-
-    pub fn is_image(&self) -> bool {
-        match self {
-            Self::File { is_image, .. } => *is_image,
-            Self::ClipboardImage { .. } => true,
-        }
-    }
-
-    pub fn detail_label(&self) -> Option<String> {
-        match self {
-            Self::File { bytes, .. } => bytes.map(format_byte_size),
-            Self::ClipboardImage {
-                size, png_bytes, ..
-            } => Some(format!(
-                "{}×{} · {}",
-                size.0,
-                size.1,
-                format_byte_size(png_bytes.len() as u64)
-            )),
-        }
-    }
-
-    pub fn help_text(&self) -> String {
-        match self {
-            Self::File { path, .. } => path.display().to_string(),
-            Self::ClipboardImage {
-                name,
-                size,
-                png_bytes,
-                ..
-            } => format!(
-                "{name} ({}×{}, {})",
-                size.0,
-                size.1,
-                format_byte_size(png_bytes.len() as u64)
-            ),
-        }
-    }
-
-    pub fn canonical_path(&self) -> Option<&PathBuf> {
-        match self {
-            Self::File { path, .. } => Some(path),
-            Self::ClipboardImage { .. } => None,
-        }
-    }
-
-    pub fn to_prompt_part(&self) -> Result<PromptPart, String> {
-        match self {
-            Self::File {
-                path,
-                name,
-                is_image: true,
-                mime_type,
-                ..
-            } => {
-                let meta = fs::metadata(path)
-                    .map_err(|e| format!("Cannot read image attachment {name}: {e}"))?;
-                if !meta.is_file() {
-                    return Err(format!("Image attachment {name} is not a regular file."));
-                }
-                if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
-                    return Err(format!(
-                        "Image attachment {name} ({}) exceeds the {} limit.",
-                        format_byte_size(meta.len()),
-                        format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64),
-                    ));
-                }
-                let file = fs::File::open(path)
-                    .map_err(|e| format!("Cannot read image attachment {name}: {e}"))?;
-                let mut data = Vec::new();
-                file.take((MAX_IMAGE_ATTACHMENT_BYTES + 1) as u64)
-                    .read_to_end(&mut data)
-                    .map_err(|e| format!("Cannot read image attachment {name}: {e}"))?;
-                if data.len() > MAX_IMAGE_ATTACHMENT_BYTES {
-                    return Err(format!(
-                        "Image attachment {name} exceeds the {} limit.",
-                        format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64),
-                    ));
-                }
-                Ok(PromptPart::Image {
-                    name: name.clone(),
-                    mime_type: mime_type
-                        .clone()
-                        .unwrap_or_else(|| "application/octet-stream".into()),
-                    data,
-                    uri: Some(path_to_file_uri(path)),
-                })
-            }
-            Self::File {
-                path,
-                name,
-                is_image: false,
-                mime_type,
-                ..
-            } => Ok(PromptPart::File {
-                path: path.clone(),
-                name: name.clone(),
-                mime_type: mime_type.clone(),
-            }),
-            Self::ClipboardImage {
-                name,
-                mime_type,
-                png_bytes,
-                ..
-            } => Ok(PromptPart::Image {
-                name: name.clone(),
-                mime_type: mime_type.clone(),
-                data: png_bytes.clone(),
-                uri: None,
-            }),
-        }
-    }
-
-    pub fn to_saved_attachment(&self) -> SavedAttachment {
-        match self {
-            Self::File {
-                path,
-                name,
-                is_image,
-                mime_type,
-                bytes,
-            } => SavedAttachment {
-                name: name.clone(),
-                kind: if *is_image {
-                    AttachmentKind::Image
-                } else {
-                    AttachmentKind::File
-                },
-                path: Some(path.display().to_string()),
-                mime_type: mime_type.clone(),
-                bytes: *bytes,
-            },
-            Self::ClipboardImage {
-                name,
-                mime_type,
-                png_bytes,
-                ..
-            } => SavedAttachment {
-                name: name.clone(),
-                kind: AttachmentKind::Image,
-                path: None,
-                mime_type: Some(mime_type.clone()),
-                bytes: Some(png_bytes.len() as u64),
-            },
-        }
-    }
 }
 
 pub(super) struct Conversation {

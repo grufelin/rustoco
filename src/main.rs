@@ -7,11 +7,13 @@ mod icons;
 mod live;
 mod platform;
 mod project_index;
+mod prompt;
 mod rendering;
 mod session;
 #[cfg(feature = "simulation")]
 mod simulation;
 mod storage;
+mod workspace;
 
 enum Mode {
     Normal,

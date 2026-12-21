@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::{
     AvailableCommand, ConfigChoice, ConfigOption, ConfigOptionSource, Event, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PlanEntry, PromptCapabilities, PromptPart,
-    ToolContent, ToolLocation, ToolUpdate, encode_prompt_blocks,
+    PermissionOptionKind, PermissionRequest, PlanEntry, PromptCapabilities, PromptError,
+    ToolContent, ToolLocation, ToolUpdate,
 };
 
 pub(super) struct Session {
@@ -95,29 +95,32 @@ impl Session {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn prompt_capabilities(&self) -> PromptCapabilities {
         self.prompt_capabilities
     }
 
-    pub(super) fn prompt_parts(&mut self, parts: &[PromptPart]) -> Result<(), String> {
+    pub(super) fn send_prompt(&mut self, blocks: Vec<Value>) -> Result<(), PromptError> {
         let Phase::Ready {
             session_id, turn, ..
         } = &mut self.phase
         else {
-            return Err("ACP session is still opening".into());
+            return Err(PromptError::Rejected("ACP session is still opening".into()));
         };
         if turn.is_some() {
-            return Err("ACP session already has an active prompt".into());
+            return Err(PromptError::Rejected(
+                "ACP session already has an active prompt".into(),
+            ));
         }
-        let blocks = encode_prompt_blocks(parts, self.prompt_capabilities)?;
-        let request_id = self.rpc.request(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": blocks,
-            }),
-        )?;
+        let request_id = self
+            .rpc
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": blocks,
+                }),
+            )
+            .map_err(PromptError::Closed)?;
         *turn = Some(Turn {
             request_id,
             cancelling: false,

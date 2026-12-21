@@ -1,9 +1,10 @@
-use super::{Agent, App, Phase, TextEdit, Tx};
+use super::{Agent, App, TextEdit, Tx};
 use crate::{
     acp::{AgentProbe, ProbeError, ProbeInfo},
     appearance::{DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE, MIN_TEXT_SIZE, ThemePreference},
     rendering::RenderMode,
     storage::AgentSource,
+    workspace::AgentChange,
 };
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit_core::{
@@ -259,36 +260,21 @@ impl App {
             .upsert_agent(previous_name.as_deref(), agent)
             .map_err(|e| format!("Check agents.json: {e}"))?;
         let saved_name = name.to_owned();
-        self.set_agent_entries(entries);
-        self.agents_load_failed = false;
-        self.agents_error = None;
+        self.update_agents(
+            entries,
+            AgentChange::Saved {
+                previous: previous_name.as_deref(),
+                name: &saved_name,
+            },
+        );
         self.form
             .invalidate(&ProbeTarget::Agent(saved_name.clone()));
         if let Some(old) = &previous_name {
             self.form.invalidate(&ProbeTarget::Agent(old.clone()));
         }
-        for i in 0..self.sessions.len() {
-            let session = &self.sessions[i].session;
-            if session.phase == Phase::Draft
-                && (session.history.agent.is_empty()
-                    || previous_name.as_ref() == Some(&session.history.agent))
-            {
-                self.reassign_draft(i, saved_name.clone());
-            }
-        }
         self.form.clear();
         self.shell.overlays.toast = Some(format!("Saved agent {saved_name}"));
         Ok(())
-    }
-
-    fn reassign_draft(&mut self, index: usize, name: String) {
-        let defaults = self
-            .project_for_cwd(&self.sessions[index].normalized_cwd)
-            .map(|project| self.agent_defaults_for(project, &name))
-            .unwrap_or_default();
-        let session = &mut self.sessions[index].session;
-        session.history.agent = name;
-        session.set_desired_defaults(defaults);
     }
 
     fn remove_agent(&mut self, index: usize) -> Result<(), String> {
@@ -306,32 +292,10 @@ impl App {
         let entries = store
             .remove_agent(&name)
             .map_err(|e| format!("Check agents.json: {e}"))?;
-        self.set_agent_entries(entries);
-        self.agents_load_failed = false;
-        self.agents_error = None;
+        self.update_agents(entries, AgentChange::Removed(&name));
         self.form.invalidate(&ProbeTarget::Agent(name.clone()));
         if self.form.editing.as_deref() == Some(name.as_str()) {
             self.form.clear();
-        }
-        if !self.has_agent(&name) {
-            let fallback_default = self
-                .agents
-                .first()
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-            for i in 0..self.sessions.len() {
-                if self.sessions[i].session.phase == Phase::Draft
-                    && self.sessions[i].session.history.agent == name
-                {
-                    let cwd = self.sessions[i].normalized_cwd.clone();
-                    let next_agent = self
-                        .project_for_cwd(&cwd)
-                        .map(|project| self.default_agent_for(project))
-                        .filter(|candidate| !candidate.is_empty())
-                        .unwrap_or_else(|| fallback_default.clone());
-                    self.reassign_draft(i, next_agent);
-                }
-            }
         }
         self.shell.overlays.toast = Some(if self.has_agent(&name) {
             format!("Removed custom override for {name}")
@@ -1020,7 +984,12 @@ read _
     let session = &mut app.sessions[0].session;
     assert_eq!(session.history.agent, "Fallback");
     session
-        .start_with_prompt(app.store.as_ref().unwrap(), &app.agents[0], "hello", || {})
+        .start_with_prompt(
+            app.store.as_ref().unwrap(),
+            &app.agent_entries[0].agent,
+            "hello",
+            || {},
+        )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {

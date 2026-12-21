@@ -202,6 +202,20 @@ impl ConfigOption {
     }
 }
 
+#[derive(Debug)]
+pub enum PromptError {
+    Rejected(String),
+    Closed(String),
+}
+
+impl std::fmt::Display for PromptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(message) | Self::Closed(message) => f.write_str(message),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     PromptCapabilities(PromptCapabilities),
@@ -499,11 +513,28 @@ impl Client {
     #[cfg(test)]
     pub fn prompt(&mut self, text: &str) -> Result<(), String> {
         self.prompt_parts(&[PromptPart::Text(text.to_owned())])
+            .map_err(|e| e.to_string())
     }
 
-    pub fn prompt_parts(&mut self, parts: &[PromptPart]) -> Result<(), String> {
+    pub fn prompt_parts(&mut self, parts: &[PromptPart]) -> Result<(), PromptError> {
+        // Capabilities are fixed at initialization. Avoid holding the reader's
+        // lock while opening files or encoding image data.
+        let capabilities = self
+            .connection
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(|| PromptError::Closed("ACP connection is closed".into()))?
+            .prompt_capabilities();
+        let blocks = encode_prompt_blocks(parts, capabilities).map_err(PromptError::Rejected)?;
         self.connection
-            .command(|session| session.prompt_parts(parts))
+            .session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| PromptError::Closed("ACP connection is closed".into()))?
+            .send_prompt(blocks)
     }
 
     pub fn cancel(&mut self) -> Result<(), String> {

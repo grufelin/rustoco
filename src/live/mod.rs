@@ -1,42 +1,43 @@
-mod forms;
+mod composer;
+mod settings;
 mod transcript;
 mod view;
 
 use crate::{
-    acp::{
-        MAX_IMAGE_ATTACHMENT_BYTES, PromptPart, format_byte_size, infer_mime_type, is_image_path,
-    },
+    acp::{MAX_IMAGE_ATTACHMENT_BYTES, format_byte_size, infer_mime_type, is_image_path},
     appearance::{
         AppearancePreference, AppearanceSettings, DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE, MIN_TEXT_SIZE,
         ThemePreference,
     },
     composer_suggest::{
         CommandSuggestion, ComposerTrigger, TriggerKind, apply_trigger_replacement, detect_trigger,
-        discover_local_skills, extract_file_mentions, merge_and_filter_commands,
+        discover_local_skills, merge_and_filter_commands,
     },
     icons, platform,
     project_index::{
         DEFAULT_MAX_ENTRIES, ProjectEntry, collect_project_entries, filter_project_entries,
     },
+    prompt::{ComposerAttachment, PromptSubmission},
     rendering::RenderPreference,
-    session::{Phase, PromptSubmission, Session},
+    session::{Phase, Session},
     storage::{
-        Agent, AgentEntry, AttachmentKind, Project, SavedAttachment, Store, expand_user_path,
-        next_project_id, project_name_from_path, validate_new_project_dir,
+        Agent, AgentEntry, Project, Store, expand_user_path, next_project_id,
+        project_name_from_path, validate_new_project_dir,
     },
+    workspace,
 };
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods, TextEdit, Tx, Waker};
 use runestone::shell::{Action, Overlay, Shell};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
-use transcript::{ComposerAttachment, Conversation};
+use transcript::Conversation;
 
 const PROJECT_INDEX_TTL: Duration = Duration::from_secs(15);
 const SKILLS_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -120,7 +121,6 @@ struct App {
     rendering: RenderPreference,
     store: Option<Store>,
     agent_entries: Vec<AgentEntry>,
-    agents: Vec<Agent>,
     agents_load_failed: bool,
     agents_error: Option<String>,
     projects: Vec<Project>,
@@ -130,7 +130,7 @@ struct App {
     next_session_id: usize,
     page: Page,
     last_session: Option<usize>,
-    form: forms::Form,
+    form: settings::Form,
     menu_target: Option<MenuTarget>,
     attach_path_input: TextEdit,
     attach_error: Option<String>,
@@ -166,7 +166,6 @@ impl App {
         let mut error = None;
         let mut appearance = AppearancePreference::default();
         let mut agent_entries = vec![];
-        let mut agents = vec![];
         let mut agents_load_failed = false;
         let mut agents_error = None;
         let mut projects = vec![];
@@ -179,7 +178,6 @@ impl App {
                 appearance = AppearancePreference::from_config_dir(&store.0);
                 match store.agent_entries() {
                     Ok(entries) => {
-                        agents = entries.iter().map(|entry| entry.agent.clone()).collect();
                         agent_entries = entries;
                     }
                     Err(e) => {
@@ -272,7 +270,6 @@ impl App {
             rendering,
             store,
             agent_entries,
-            agents,
             agents_load_failed,
             agents_error,
             projects,
@@ -282,7 +279,7 @@ impl App {
             next_session_id,
             page: Page::Empty,
             last_session: None,
-            form: forms::Form::new(),
+            form: settings::Form::new(),
             menu_target: None,
             attach_path_input: TextEdit::default(),
             attach_error: None,
@@ -345,9 +342,24 @@ impl App {
         }
     }
 
-    fn set_agent_entries(&mut self, entries: Vec<AgentEntry>) {
-        self.agents = entries.iter().map(|entry| entry.agent.clone()).collect();
+    fn update_agents(&mut self, entries: Vec<AgentEntry>, change: workspace::AgentChange<'_>) {
         self.agent_entries = entries;
+        self.agents_load_failed = false;
+        self.agents_error = None;
+        for conversation in &mut self.sessions {
+            let project = self
+                .projects
+                .iter()
+                .find(|p| p.path == conversation.normalized_cwd);
+            if let Err(error) = workspace::update_draft(
+                &mut conversation.session,
+                project,
+                &self.agent_entries,
+                &change,
+            ) {
+                self.error = Some(error);
+            }
+        }
     }
 
     fn live_appearance(&self) -> AppearanceSettings {
@@ -418,14 +430,6 @@ impl App {
 
     fn project_for_cwd_mut(&mut self, cwd: &Path) -> Option<&mut Project> {
         self.projects.iter_mut().find(|p| p.path == cwd)
-    }
-
-    fn agent_defaults_for(&self, project: &Project, agent: &str) -> BTreeMap<String, String> {
-        project
-            .agent_defaults
-            .get(agent)
-            .cloned()
-            .unwrap_or_default()
     }
 
     fn sessions_for_project(&self, project: &Project) -> Vec<&Conversation> {
@@ -502,20 +506,8 @@ impl App {
         true
     }
 
-    fn default_agent_for(&self, project: &Project) -> String {
-        if let Some(preferred) = &project.default_agent
-            && self.agents.iter().any(|a| &a.name == preferred)
-        {
-            return preferred.clone();
-        }
-        self.agents
-            .first()
-            .map(|a| a.name.clone())
-            .unwrap_or_default()
-    }
-
     fn has_agent(&self, name: &str) -> bool {
-        !name.is_empty() && self.agents.iter().any(|a| a.name == name)
+        workspace::agent(&self.agent_entries, name).is_some()
     }
 
     fn save_projects(&mut self) {
@@ -538,7 +530,7 @@ impl App {
     }
 
     fn create_draft_in_project(&mut self, project_id: &str) -> Option<usize> {
-        let project = self.projects.iter().find(|p| p.id == project_id)?.clone();
+        let project = self.projects.iter().find(|p| p.id == project_id)?;
         if let Some(existing) = self
             .sessions
             .iter()
@@ -546,11 +538,9 @@ impl App {
         {
             return Some(existing.id);
         }
-        let agent = self.default_agent_for(&project);
-        let defaults = self.agent_defaults_for(&project, &agent);
+        let session = workspace::create_draft(&self.agent_entries, project);
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let session = Session::draft_with_defaults(project.path.clone(), agent, defaults);
         self.sessions.push(Conversation::new(id, session));
         Some(id)
     }
@@ -713,449 +703,6 @@ impl App {
             .open_popover_at("session-menu", anchor, tx);
     }
 
-    fn open_composer_agent_menu(&mut self, conv_id: usize, tx: &mut Tx) {
-        let Some(conv) = self.find_session(conv_id) else {
-            return;
-        };
-        if conv.session.phase != Phase::Draft || self.agents.is_empty() {
-            return;
-        }
-        self.menu_target = Some(MenuTarget::ComposerAgent(conv_id));
-        self.shell
-            .overlays
-            .open_popover_at("composer-agent-menu", "composer-agent", tx);
-    }
-
-    fn open_composer_config_menu(&mut self, conv_id: usize, config_id: String, tx: &mut Tx) {
-        let Some(conv) = self.find_session(conv_id) else {
-            return;
-        };
-        if conv.session.phase != Phase::Ready || conv.session.is_switching_config() {
-            return;
-        }
-        let anchor = format!("composer-config-{config_id}");
-        self.menu_target = Some(MenuTarget::ComposerConfig { conv_id, config_id });
-        self.shell
-            .overlays
-            .open_popover_at("composer-config-menu", anchor, tx);
-    }
-
-    fn open_attach_menu(&mut self, conv_id: usize, tx: &mut Tx) {
-        let Some(conv) = self.find_session(conv_id) else {
-            return;
-        };
-        if matches!(conv.session.phase, Phase::Running | Phase::Stopping) {
-            return;
-        }
-        self.suggest = None;
-        self.attach_path_input = TextEdit::default();
-        self.attach_error = None;
-        self.menu_target = Some(MenuTarget::ComposerAttach(conv_id));
-        self.shell
-            .overlays
-            .open_popover_at("composer-attach-menu", "composer-attach", tx);
-        tx.focus("attach-path-input", false);
-    }
-
-    fn browse_attach_files(&mut self, conv_id: usize) {
-        if self.file_picker.is_some() {
-            return;
-        }
-        let initial = self.find_session(conv_id).map(|c| c.normalized_cwd.clone());
-        let (sender, receiver) = mpsc::channel();
-        let wake = self.waker.clone();
-        self.file_picker = Some((conv_id, receiver));
-        self.attach_error = None;
-        thread::spawn(move || {
-            let result = platform::pick_files(initial.as_deref());
-            let _ = sender.send(result);
-            if let Some(w) = wake {
-                w();
-            }
-        });
-    }
-
-    fn confirm_attach_path(&mut self, conv_id: usize, tx: &mut Tx) {
-        let raw = self.attach_path_input.text.trim().to_owned();
-        if raw.is_empty() {
-            self.attach_error = Some("Enter a file path".into());
-            return;
-        }
-        let Some(cwd) = self.find_session(conv_id).map(|c| c.normalized_cwd.clone()) else {
-            return;
-        };
-        let expanded = expand_user_path(&raw);
-        let resolved = if expanded.is_absolute() {
-            expanded
-        } else {
-            cwd.join(expanded)
-        };
-        match self.attach_file_path(conv_id, resolved) {
-            Ok(()) => {
-                self.attach_path_input = TextEdit::default();
-                self.attach_error = None;
-                self.menu_target = None;
-                self.shell.overlays.dismiss(tx);
-                tx.focus("draft", false);
-            }
-            Err(err) => {
-                self.attach_error = Some(err);
-            }
-        }
-    }
-
-    fn attach_file_path(&mut self, conv_id: usize, path: PathBuf) -> Result<(), String> {
-        if !path.exists() {
-            return Err(format!("File does not exist: {}", path.display()));
-        }
-        let meta =
-            fs::metadata(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("Path is not a file: {}", path.display()));
-        }
-        let canonical = path.canonicalize().unwrap_or(path);
-        let is_image = is_image_path(&canonical);
-        if is_image && meta.len() > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
-            return Err(format!(
-                "Image {} ({}) exceeds the {} limit.",
-                canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| canonical.display().to_string()),
-                format_byte_size(meta.len()),
-                format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64),
-            ));
-        }
-        let mime_type = infer_mime_type(&canonical).map(str::to_owned);
-        let Some(conv) = self.find_session_mut(conv_id) else {
-            return Err("Session not found".into());
-        };
-        if conv
-            .attachments
-            .iter()
-            .any(|att| att.canonical_path() == Some(&canonical))
-        {
-            return Ok(());
-        }
-        let cwd = conv.normalized_cwd.clone();
-        let name = canonical
-            .strip_prefix(&cwd)
-            .ok()
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| canonical.display().to_string());
-        conv.attachments.push(ComposerAttachment::File {
-            path: canonical,
-            name,
-            is_image,
-            mime_type,
-            bytes: Some(meta.len()),
-        });
-        self.error = None;
-        Ok(())
-    }
-
-    fn attach_clipboard_image(
-        &mut self,
-        conv_id: usize,
-        image: &ClipboardImage,
-    ) -> Result<(), String> {
-        let png = image.png();
-        if png.len() > MAX_IMAGE_ATTACHMENT_BYTES {
-            return Err(format!(
-                "Pasted image ({}) exceeds the {} limit.",
-                format_byte_size(png.len() as u64),
-                format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64),
-            ));
-        }
-        self.next_clipboard_image_id += 1;
-        let id = self.next_clipboard_image_id;
-        let Some(conv) = self.find_session_mut(conv_id) else {
-            return Err("Session not found".into());
-        };
-        conv.attachments.push(ComposerAttachment::ClipboardImage {
-            id,
-            name: format!("clipboard-{id}.png"),
-            mime_type: "image/png".into(),
-            png_bytes: png.to_vec(),
-            size: image.size(),
-        });
-        self.error = None;
-        Ok(())
-    }
-
-    fn remove_attachment(&mut self, conv_id: usize, index: usize) {
-        if let Some(conv) = self.find_session_mut(conv_id)
-            && index < conv.attachments.len()
-        {
-            conv.attachments.remove(index);
-        }
-    }
-
-    fn handle_composer_paste(&mut self, content: &ClipboardContent, _tx: &mut Tx) -> bool {
-        let Some(conv_id) = self.active_session_id() else {
-            return false;
-        };
-        if !content.files().is_empty() {
-            let mut last_err = None;
-            for path in content.files() {
-                if let Err(err) = self.attach_file_path(conv_id, path.clone()) {
-                    last_err = Some(err);
-                }
-            }
-            if let Some(err) = last_err {
-                self.error = Some(err);
-            }
-            return true;
-        }
-        if let Some(image) = content.image() {
-            if let Err(err) = self.attach_clipboard_image(conv_id, image) {
-                self.error = Some(err);
-            }
-            return true;
-        }
-        false
-    }
-
-    fn is_suggest_popover_open(&self) -> bool {
-        matches!(
-            self.shell.overlays.active(),
-            Some(Overlay::Popover {
-                id: "composer-suggest",
-                ..
-            })
-        )
-    }
-
-    fn ensure_project_index(&mut self, cwd: &Path) {
-        let root = cwd.to_path_buf();
-        let fresh = self
-            .project_index_cache
-            .get(&root)
-            .is_some_and(|c| c.indexed_at.elapsed() < PROJECT_INDEX_TTL);
-        if fresh || self.project_index_pending.contains_key(&root) {
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
-        let wake = self.waker.clone();
-        let scan_root = root.clone();
-        self.project_index_pending.insert(root, receiver);
-        thread::spawn(move || {
-            let entries = collect_project_entries(&scan_root, DEFAULT_MAX_ENTRIES);
-            let _ = sender.send(entries);
-            if let Some(w) = wake {
-                w();
-            }
-        });
-    }
-
-    fn ensure_local_skills(&mut self, cwd: &Path) {
-        let root = cwd.to_path_buf();
-        let fresh = self
-            .skills_cache
-            .get(&root)
-            .is_some_and(|(at, _)| at.elapsed() < SKILLS_CACHE_TTL);
-        if fresh {
-            return;
-        }
-        let skills = discover_local_skills(&root);
-        self.skills_cache.insert(root, (Instant::now(), skills));
-    }
-
-    fn suggest_items(&self, state: &ComposerSuggestState) -> SuggestList {
-        let Some(conv) = self.find_session(state.conv_id) else {
-            return SuggestList::Commands(Vec::new());
-        };
-        let root = conv.normalized_cwd.clone();
-        match state.trigger.kind {
-            TriggerKind::Mention => {
-                let loading = self.project_index_pending.contains_key(&root);
-                let items = self
-                    .project_index_cache
-                    .get(&root)
-                    .map(|cache| {
-                        filter_project_entries(&cache.entries, &state.trigger.query, SUGGEST_LIMIT)
-                            .into_iter()
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                SuggestList::Mentions { items, loading }
-            }
-            TriggerKind::Command => {
-                let local = self
-                    .skills_cache
-                    .get(&root)
-                    .map(|(_, skills)| skills.as_slice())
-                    .unwrap_or(&[]);
-                let items = merge_and_filter_commands(
-                    conv.session.available_commands(),
-                    local,
-                    &state.trigger.query,
-                    SUGGEST_LIMIT,
-                );
-                SuggestList::Commands(items)
-            }
-        }
-    }
-
-    fn sync_composer_suggest(&mut self, tx: &mut Tx) {
-        let Some(conv_id) = self.active_session_id() else {
-            self.dismiss_composer_suggest(tx, false);
-            return;
-        };
-        let Some((trigger, cwd)) = self
-            .find_session(conv_id)
-            .map(|conv| (detect_trigger(&conv.draft), conv.normalized_cwd.clone()))
-        else {
-            self.dismiss_composer_suggest(tx, false);
-            return;
-        };
-
-        let Some(trigger) = trigger else {
-            self.suggest_dismissed = None;
-            self.dismiss_composer_suggest(tx, false);
-            return;
-        };
-
-        if self.suggest_dismissed == Some((conv_id, trigger.range.start)) {
-            self.dismiss_composer_suggest(tx, false);
-            return;
-        }
-        self.suggest_dismissed = None;
-
-        // Avoid stomping a modal dialog or another menu popover.
-        if self.shell.overlays.active().is_some() && !self.is_suggest_popover_open() {
-            return;
-        }
-
-        let selected = match &self.suggest {
-            Some(prev)
-                if prev.conv_id == conv_id
-                    && prev.trigger.kind == trigger.kind
-                    && prev.trigger.query == trigger.query =>
-            {
-                prev.selected
-            }
-            _ => 0,
-        };
-        match trigger.kind {
-            TriggerKind::Mention => self.ensure_project_index(&cwd),
-            TriggerKind::Command => self.ensure_local_skills(&cwd),
-        }
-        self.suggest = Some(ComposerSuggestState {
-            conv_id,
-            trigger,
-            selected,
-        });
-        if let Some(state) = self.suggest.clone() {
-            let count = self.suggest_items(&state).len();
-            if let Some(cur) = self.suggest.as_mut() {
-                cur.selected = if count == 0 {
-                    0
-                } else {
-                    cur.selected.min(count - 1)
-                };
-            }
-        }
-        self.shell
-            .overlays
-            .open_passive_popover("composer-suggest", "draft");
-    }
-
-    fn dismiss_composer_suggest(&mut self, tx: &mut Tx, remember_suppression: bool) {
-        if remember_suppression && let Some(state) = &self.suggest {
-            self.suggest_dismissed = Some((state.conv_id, state.trigger.range.start));
-        }
-        self.suggest = None;
-        if self.is_suggest_popover_open() {
-            self.shell.overlays.dismiss(tx);
-        }
-    }
-
-    fn accept_composer_suggestion(&mut self, index: usize, tx: &mut Tx) -> bool {
-        let Some(state) = self.suggest.clone() else {
-            return false;
-        };
-        let list = self.suggest_items(&state);
-        let inserted = match list {
-            SuggestList::Mentions { items, .. } => {
-                let Some(entry) = items.get(index) else {
-                    return false;
-                };
-                if entry.path.contains(char::is_whitespace) {
-                    format!("@\"{}\"", entry.path)
-                } else {
-                    format!("@{}", entry.path)
-                }
-            }
-            SuggestList::Commands(items) => {
-                let Some(cmd) = items.get(index) else {
-                    return false;
-                };
-                format!("/{}", cmd.name)
-            }
-        };
-        let Some(conv) = self.find_session_mut(state.conv_id) else {
-            return false;
-        };
-        apply_trigger_replacement(&mut conv.draft, state.trigger.range, &inserted);
-        self.suggest_dismissed = None;
-        self.dismiss_composer_suggest(tx, false);
-        tx.focus("draft", false);
-        true
-    }
-
-    fn handle_composer_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.is_suggest_popover_open() || ev.mods != Mods::default() {
-            return false;
-        }
-        let Some(state) = self.suggest.clone() else {
-            return false;
-        };
-        let count = self.suggest_items(&state).len();
-        match ev.key {
-            Key::Escape => {
-                self.dismiss_composer_suggest(tx, true);
-                true
-            }
-            Key::Down | Key::Up if count > 0 => {
-                if let Some(cur) = self.suggest.as_mut() {
-                    cur.selected = if ev.key == Key::Down {
-                        (cur.selected + 1) % count
-                    } else {
-                        (cur.selected + count - 1) % count
-                    };
-                    tx.scroll_into_view_in("popup-body", &format!("suggest-item-{}", cur.selected));
-                }
-                true
-            }
-            Key::Tab => {
-                if count > 0 {
-                    let idx = state.selected.min(count - 1);
-                    self.accept_composer_suggestion(idx, tx)
-                } else {
-                    false
-                }
-            }
-            Key::Enter => {
-                if count > 0 {
-                    let idx = state.selected.min(count - 1);
-                    self.accept_composer_suggestion(idx, tx)
-                } else {
-                    self.dismiss_composer_suggest(tx, true);
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-
     fn open_remove_project_dialog(&mut self, project_id: String, tx: &mut Tx) {
         self.remove_project_target = Some(project_id);
         self.dialog_error = None;
@@ -1300,50 +847,12 @@ impl App {
         self.shell.overlays.dismiss(tx);
     }
 
-    fn set_draft_agent(&mut self, conv_id: usize, agent_name: String) {
-        let cwd = match self.find_session_mut(conv_id) {
-            Some(conv) => match conv.session.set_agent(agent_name.clone()) {
-                Ok(()) => conv.normalized_cwd.clone(),
-                Err(e) => {
-                    self.error = Some(e);
-                    return;
-                }
-            },
-            None => return,
-        };
-        let mut defaults = BTreeMap::new();
-        let mut projects_changed = false;
-        if let Some(project) = self.project_for_cwd_mut(&cwd) {
-            if project.default_agent.as_deref() != Some(agent_name.as_str()) {
-                project.default_agent = Some(agent_name.clone());
-                projects_changed = true;
-            }
-            if let Some(saved) = project.agent_defaults.get(&agent_name) {
-                defaults = saved.clone();
-            }
-        }
-        if let Some(conv) = self.find_session_mut(conv_id) {
-            conv.session.set_desired_defaults(defaults);
-        }
-        self.error = None;
-        if projects_changed {
-            self.save_projects();
-        }
-    }
-
-    fn select_config_option(&mut self, conv_id: usize, config_id: String, value: String) {
-        let Some(conv) = self.find_session_mut(conv_id) else {
-            return;
-        };
-        self.error = conv.session.set_config_option(&config_id, &value).err();
-    }
-
     fn connect(&mut self, conv_id: usize) {
         let agent_name = match self.find_session(conv_id) {
             Some(c) => c.session.history.agent.clone(),
             None => return,
         };
-        let Some(agent) = self.agents.iter().find(|a| a.name == agent_name).cloned() else {
+        let Some(agent) = workspace::agent(&self.agent_entries, &agent_name).cloned() else {
             self.error = Some(format!(
                 "Configure {agent_name} in Settings to resume this session."
             ));
@@ -1518,9 +1027,7 @@ impl App {
             let outcome = conversation.session.poll();
             if outcome.changed {
                 conversation.restore_failed_submission();
-                if matches!(conversation.session.phase, Phase::Running | Phase::Ready)
-                    && !conversation.session.is_switching_config()
-                {
+                if outcome.first_prompt_sent {
                     conversation.pending_attachments_backup = None;
                 }
                 if let Some(err) = outcome.prompt_error.or(outcome.config_error) {
@@ -1564,160 +1071,6 @@ impl App {
             }
         }
         changed
-    }
-
-    fn build_submission(
-        text: &str,
-        attachments: &[ComposerAttachment],
-        cwd: &Path,
-    ) -> Result<PromptSubmission, String> {
-        let mut parts = Vec::new();
-        let mut saved_attachments = Vec::new();
-        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-
-        if !text.is_empty() {
-            parts.push(PromptPart::Text(text.to_owned()));
-        }
-        for att in attachments {
-            parts.push(att.to_prompt_part()?);
-            saved_attachments.push(att.to_saved_attachment());
-            if let Some(path) = att.canonical_path() {
-                seen_paths.insert(path.clone());
-            }
-        }
-        for (display, canonical) in extract_file_mentions(text, cwd) {
-            if seen_paths.insert(canonical.clone()) {
-                let mime_type = infer_mime_type(&canonical).map(str::to_owned);
-                parts.push(PromptPart::File {
-                    path: canonical.clone(),
-                    name: display.clone(),
-                    mime_type: mime_type.clone(),
-                });
-                saved_attachments.push(SavedAttachment {
-                    name: display,
-                    kind: AttachmentKind::Mention,
-                    path: Some(canonical.display().to_string()),
-                    mime_type,
-                    bytes: fs::metadata(&canonical)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map(|m| m.len()),
-                });
-            }
-        }
-        Ok(PromptSubmission {
-            text: text.to_owned(),
-            parts,
-            saved_attachments,
-        })
-    }
-
-    fn submit(&mut self, tx: &mut Tx) {
-        self.dismiss_composer_suggest(tx, false);
-        let Some(conv_id) = self.active_session_id() else {
-            return;
-        };
-        let (phase, text, attachments, cwd, agent_name) = match self.find_session(conv_id) {
-            Some(c) => (
-                c.session.phase == Phase::Draft,
-                c.draft.text.clone(),
-                c.attachments.clone(),
-                c.session.history.cwd.clone(),
-                c.session.history.agent.clone(),
-            ),
-            None => return,
-        };
-        if text.trim().is_empty() && attachments.is_empty() {
-            return;
-        }
-        let submission = match Self::build_submission(&text, &attachments, &cwd) {
-            Ok(sub) => sub,
-            Err(err) => {
-                self.error = Some(err);
-                return;
-            }
-        };
-
-        if phase {
-            if self.store.is_none() {
-                self.error = Some("No writable config directory".into());
-                return;
-            }
-            let agent = self
-                .agents
-                .iter()
-                .find(|a| a.name == agent_name)
-                .or_else(|| self.agents.first())
-                .cloned();
-            let Some(agent) = agent else {
-                self.error = Some("Add an agent in Settings to start a session.".into());
-                return;
-            };
-            let wake = self.waker.clone();
-            self.set_draft_agent(conv_id, agent.name.clone());
-            let Some(store) = self.store.as_ref() else {
-                self.error = Some("No writable config directory".into());
-                return;
-            };
-            let Some(conv) = self.sessions.iter_mut().find(|c| c.id == conv_id) else {
-                return;
-            };
-            conv.pending_attachments_backup = if attachments.is_empty() {
-                None
-            } else {
-                Some(attachments)
-            };
-            let result = conv
-                .session
-                .start_with_submission(store, &agent, submission, move || {
-                    if let Some(w) = &wake {
-                        w()
-                    }
-                });
-            if conv.session.history.cwd != conv.normalized_cwd {
-                conv.normalized_cwd = crate::storage::normalize_path(&conv.session.history.cwd);
-            }
-            match result {
-                Ok(()) => {
-                    conv.draft.clear();
-                    conv.attachments.clear();
-                    conv.restore_failed_submission();
-                    conv.project();
-                    conv.transcript.latest(tx);
-                }
-                Err(e) => {
-                    conv.pending_attachments_backup = None;
-                    self.error = Some(e);
-                }
-            }
-            return;
-        }
-
-        let Some(conv) = self.find_session_mut(conv_id) else {
-            return;
-        };
-        if conv.session.phase != Phase::Ready || conv.session.is_switching_config() {
-            return;
-        }
-        match conv.session.prompt_submission(submission) {
-            Ok(()) => {
-                conv.draft.clear();
-                conv.attachments.clear();
-                conv.pending_attachments_backup = None;
-                conv.project();
-                conv.transcript.latest(tx);
-                self.error = None;
-            }
-            Err(e) => self.error = Some(e),
-        }
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        for conv in &mut self.sessions {
-            conv.session.shutdown();
-        }
     }
 }
 
