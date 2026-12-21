@@ -897,3 +897,57 @@ fn first_submit_and_agent_change_keep_project_save_errors_visible() {
         assert!(app.error.as_deref().unwrap().contains("projects.json"));
     });
 }
+
+#[test]
+fn startup_failure_dismisses_stale_mentions_when_restoring_unicode_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("notes.txt"), "notes").unwrap();
+    let store = Store(dir.path().into());
+    store
+        .save_projects(&[Project {
+            id: "proj".into(),
+            name: "Repo".into(),
+            path: repo.clone(),
+            expanded: true,
+            default_agent: Some("Fail".into()),
+            agent_defaults: BTreeMap::new(),
+        }])
+        .unwrap();
+    store
+        .save_agents(&[Agent {
+            name: "Fail".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "read _; while [ ! -f exit ]; do sleep 0.01; done; exit 1".into(),
+            ],
+        }])
+        .unwrap();
+
+    let mut rt = boot(store);
+    let id = rt.state.active_session_id().unwrap();
+    click(&mut rt, "draft");
+    type_text(&mut rt, "éclair");
+    click(&mut rt, "send");
+    click(&mut rt, "draft");
+    type_text(&mut rt, "@");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.find("suggest-item-0").is_none() {
+        advance(&mut rt, 0.05);
+        assert!(Instant::now() < deadline, "expected a file suggestion");
+    }
+
+    // The old mention ends at byte 1, inside the restored é.
+    fs::write(repo.join("exit"), "").unwrap();
+    while rt.state.find_session(id).unwrap().draft.text == "@" {
+        advance(&mut rt, 0.05);
+        assert!(Instant::now() < deadline, "expected the first prompt back");
+    }
+    assert_eq!(rt.state.find_session(id).unwrap().draft.text, "éclair\n\n@");
+    assert!(rt.find("composer-suggest-list").is_none());
+    rt.key(KeyEvent::from(Key::Tab));
+    advance(&mut rt, 0.05);
+    assert_eq!(rt.state.find_session(id).unwrap().draft.text, "éclair\n\n@");
+}

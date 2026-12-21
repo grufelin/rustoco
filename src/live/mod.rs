@@ -1022,11 +1022,14 @@ impl App {
         }
 
         let active = self.active_session_id();
+        let mut restored_active_draft = false;
         let mut confirmed_defaults: Vec<(PathBuf, String, String, String)> = Vec::new();
         for conversation in &mut self.sessions {
             let outcome = conversation.session.poll();
             if outcome.changed {
-                conversation.restore_failed_submission();
+                if conversation.restore_failed_submission() && active == Some(conversation.id) {
+                    restored_active_draft = true;
+                }
                 if outcome.first_prompt_sent {
                     conversation.pending_attachments_backup = None;
                 }
@@ -1054,6 +1057,10 @@ impl App {
                 }
                 changed = true;
             }
+        }
+        if restored_active_draft {
+            self.suggest_dismissed = None;
+            self.dismiss_composer_suggest(tx, false);
         }
         if !confirmed_defaults.is_empty() {
             let mut projects_changed = false;

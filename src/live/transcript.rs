@@ -92,11 +92,13 @@ impl Conversation {
             && self.attachments.is_empty()
     }
 
-    pub fn restore_failed_submission(&mut self) {
+    /// Returns whether restoring text replaced the editor and its byte offsets.
+    pub fn restore_failed_submission(&mut self) -> bool {
         let Some(failed) = self.session.take_failed_submission() else {
-            return;
+            return false;
         };
-        if !failed.text.is_empty() {
+        let restored_text = !failed.text.is_empty();
+        if restored_text {
             let mut text = failed.text;
             if !self.draft.text.is_empty() {
                 text.push_str("\n\n");
@@ -115,6 +117,7 @@ impl Conversation {
             previous.append(&mut self.attachments);
             self.attachments = previous;
         }
+        restored_text
     }
 
     pub fn status(&self) -> &'static str {

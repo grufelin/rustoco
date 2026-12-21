@@ -402,6 +402,11 @@ impl App {
         let Some(conv) = self.find_session_mut(state.conv_id) else {
             return false;
         };
+        // Recovery can replace the draft without an editor change event.
+        if detect_trigger(&conv.draft).as_ref() != Some(&state.trigger) {
+            self.dismiss_composer_suggest(tx, false);
+            return true;
+        }
         apply_trigger_replacement(&mut conv.draft, state.trigger.range, &inserted);
         self.suggest_dismissed = None;
         self.dismiss_composer_suggest(tx, false);
