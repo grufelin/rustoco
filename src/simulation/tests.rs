@@ -92,7 +92,15 @@ fn settings_open_above_sidebar_navigation_without_a_command_palette() {
     rt.key(KeyEvent::from(Key::Escape));
     advance(&mut rt, 0.2);
     assert!(rt.find("settings-content").is_none());
-    assert!(rt.find("draft").is_some());
+    click(&mut rt, "draft");
+    rt.key(KeyEvent::from(Key::Text("Local note".into())));
+    advance(&mut rt, 0.2);
+    let draft = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.focused && e.text.as_deref() == Some("Local note"))
+        .unwrap();
+    assert_eq!(draft.text_style.unwrap().weight, 500.);
 }
 
 #[test]

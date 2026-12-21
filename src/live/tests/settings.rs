@@ -129,6 +129,12 @@ fn live_settings_appearance_controls_persist_and_apply_across_restart() {
     assert_eq!(reloaded.state.shell.appearance.scheme(), ColorScheme::Dark);
     assert_eq!(reloaded.state.shell.appearance.base_size(), Some(18.));
     assert_eq!(reloaded.state.shell.appearance.reduced_motion, Some(true));
+    let sidebar = reloaded
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sidebar-scope"))
+        .unwrap();
+    assert_eq!(sidebar.fill, rune_adwaita::tokens(true).surface.panel);
 }
 
 #[test]
